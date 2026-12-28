@@ -75,7 +75,14 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 
 ## Changelog
 
-### v2.0 (Current)
+### v2.1 (Current)
+- **Android SAF Playlist Import & Persistence**: Switched multi-MP4 import to `ActivityResultContracts.OpenMultipleDocuments()` with `takePersistableUriPermission`, saving duration, resolution, rotation, file size (`OpenableColumns.SIZE`), and cached JPEG thumbnails across app restarts. Startup URI verification flags moved/deleted/revoked files as `MISSING` and auto-skips them cleanly.
+- **Gapless ExoPlayer Queueing & Anti-Black-Frame Hold**: Upgraded `LocalVideoEngine` to queue the entire playlist via `ExoPlayer.setMediaSources(...)` with `onMediaItemTransition(...)`, `REPEAT_MODE_ALL` (**Loop All**), `REPEAT_MODE_ONE` (**Loop One**), and `REPEAT_MODE_OFF` (**Play Once** / **Stop at End**). Holds the last decoded frame during transitions so the H.264 RTMP stream never flashes black frames.
+- **Playlist Timeline & Drag-and-Drop Reordering**: Added a proportional clip timeline bar with live progress fill, drag handle reordering (`detectVerticalDragGestures`), rename dialog, **Verify Files** button, `MISSING` warning banner/badges, and large `48.dp–56.dp` broadcast transport controls.
+- **Zero-Restart Live Scene Switching & Per-Scene Config**: Each scene now stores its **video source, playback mode, optional linked playlist clip, PiP layout, and output format**. Switching scenes updates sources, overlays, PiP, and playback mode instantly without restarting the RTMP connection (output resolution stays locked while live to prevent encoder/RTMP reconnects). Added `ACTIVE` pill badge, top-bar scene indicator, and `SceneConfigDialog`.
+- **Added `PlaylistAndSceneTest.kt`**: Covers drag-and-drop reordering, `Loop All` / `Loop One` / `Play Once` / `Stop at End`, missing-file auto-skip, metadata formatting, DataStore JSON round-trip persistence, and **multi-clip RTMP loopback timestamp continuity on a single publish session**.
+
+### v2.0
 - **5-Tab Professional Broadcast Console**: Reorganized navigation into **`Scenes`**, **`Sources`**, **`Graphics`**, **`Audio`**, and **`Stream`** with responsive Compact (phone `NavigationBar`) and Expanded (tablet `NavigationRail` + split deck) layouts.
 - **Multi-Scene Switcher & Dashboard**: Starter scenes (`Main Live`, `Screen + PiP`, `Intermission`) with instant 1-tap live switching, create/save/rename/duplicate/delete, and live Studio Overview pills (`NETWORK`, `SCENE`, `REC`).
 - **Picture-in-Picture & Split Layouts**: Corner CameraX PiP overlays (`BR`, `BL`, `TR`, `TL`) and `Side-by-Side` split layout with adjustable PiP scale, rendered live in both preview and H.264 output.

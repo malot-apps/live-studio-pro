@@ -56,6 +56,7 @@ class LocalVideoEngine(
     private val onVideoFrame: (Bitmap) -> Unit,
     private val onPcmAudio: (ByteArray) -> Unit,
     private val onEndReached: (reason: String) -> Unit,
+    private val onMissingOrBrokenItem: (id: String, reason: String) -> Unit = { _, _ -> },
     private val onLog: (LogLevel, String) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -66,12 +67,15 @@ class LocalVideoEngine(
     private var player: ExoPlayer? = null
     private var attachedTextureView: TextureView? = null
     private var playlist: List<PlaylistVideoItem> = emptyList()
+    private var queuedIds: List<String> = emptyList()
+    private val failedIds: MutableSet<String> = mutableSetOf()
     private var activeIndex: Int = -1
     private var endMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END
     private var isHlsMode: Boolean = false
     private var isMuted: Boolean = false
     private var activeBroadcastFrameLoop = false
     private var targetFps: Int = 30
+    @Volatile private var lastValidBitmap: Bitmap? = null
 
     private val _playbackState = MutableStateFlow(VideoPlaybackState())
     val playbackState: StateFlow<VideoPlaybackState> = _playbackState.asStateFlow()
@@ -133,9 +137,39 @@ class LocalVideoEngine(
 
         val exo = ExoPlayer.Builder(context, renderersFactory).build().apply {
             volume = if (isMuted) 0f else 1f
-            repeatMode = if (endMode == PlaybackEndMode.LOOP) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            repeatMode = exoRepeatMode(endMode)
 
             addListener(object : Player.Listener {
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    if (isHlsMode || mediaItem == null) return
+                    val mediaId = mediaItem.mediaId
+                    val idx = playlist.indexOfFirst { it.id == mediaId }.takeIf { it >= 0 }
+                        ?: currentMediaItemIndex.takeIf { it in playlist.indices }
+                        ?: return
+                    activeIndex = idx
+                    val item = playlist[idx]
+                    val dur = duration.takeIf { d -> d != C.TIME_UNSET && d > 0L } ?: item.durationMs
+                    _playbackState.update {
+                        it.copy(
+                            activeIndex = idx,
+                            currentTitle = item.title,
+                            currentPositionMs = 0L,
+                            durationMs = dur,
+                            videoWidth = item.width.takeIf { w -> w > 0 } ?: it.videoWidth,
+                            videoHeight = item.height.takeIf { h -> h > 0 } ?: it.videoHeight,
+                            rotationDeg = item.rotationDeg,
+                            isEnded = false,
+                            endMode = endMode,
+                            statusText = if (isPlaying) "Playing ${item.title}" else it.statusText,
+                        )
+                    }
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                        onLog(LogLevel.INFO, "Seamless transition → ${idx + 1}/${playlist.size}: ${item.title}")
+                    } else if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                        onLog(LogLevel.INFO, "Looping clip: ${item.title}")
+                    }
+                }
+
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     val status = when (playbackState) {
                         Player.STATE_BUFFERING -> if (isHlsMode) "Buffering HLS stream…" else "Buffering video…"
@@ -204,6 +238,27 @@ class LocalVideoEngine(
                         )
                     }
                     onLog(LogLevel.ERROR, "Video/HLS decoder error (#$count): $msg")
+
+                    // Gracefully skip deleted / corrupt / unsupported local playlist items
+                    if (!isHlsMode && activeIndex in playlist.indices) {
+                        val failedItem = playlist[activeIndex]
+                        failedIds.add(failedItem.id)
+                        onMissingOrBrokenItem(failedItem.id, error.errorCodeName)
+                        val wrap = endMode == PlaybackEndMode.LOOP_ALL
+                        val nextPlayable = PlaylistController.findNextPlayableIndex(
+                            items = playlist,
+                            currentIndex = activeIndex,
+                            failedIds = failedIds,
+                            wrap = wrap,
+                        )
+                        if (nextPlayable >= 0 && nextPlayable != activeIndex) {
+                            onLog(LogLevel.WARN, "Skipping unavailable clip '${failedItem.title}' → '${playlist[nextPlayable].title}'.")
+                            loadLocalVideo(playlist, nextPlayable, autoPlay = true)
+                        } else {
+                            onLog(LogLevel.ERROR, "No playable videos left in playlist.")
+                            onEndReached("All playlist files unavailable or unsupported")
+                        }
+                    }
                 }
             })
 
@@ -260,51 +315,135 @@ class LocalVideoEngine(
         }
     }
 
+    private fun exoRepeatMode(mode: PlaybackEndMode): Int = when (mode) {
+        PlaybackEndMode.LOOP -> Player.REPEAT_MODE_ONE
+        PlaybackEndMode.LOOP_ALL -> Player.REPEAT_MODE_ALL
+        PlaybackEndMode.STOP_AT_END, PlaybackEndMode.NEXT_IN_PLAYLIST -> Player.REPEAT_MODE_OFF
+    }
+
     fun setEndMode(mode: PlaybackEndMode) {
         endMode = mode
         mainHandler.post {
-            player?.repeatMode = if (mode == PlaybackEndMode.LOOP) {
-                Player.REPEAT_MODE_ONE
-            } else {
-                Player.REPEAT_MODE_OFF
+            if (!isHlsMode) {
+                player?.repeatMode = exoRepeatMode(mode)
             }
             _playbackState.update { it.copy(endMode = mode) }
         }
     }
 
     fun setPlaylist(items: List<PlaylistVideoItem>) {
+        val prevActiveId = playlist.getOrNull(activeIndex)?.id
         playlist = items
-        if (activeIndex >= items.size) {
-            activeIndex = items.lastIndex
+        // Clear stale failed IDs for items removed or re-verified accessible
+        val validIds = items.filterNot { it.isMissing }.map { it.id }.toSet()
+        failedIds.retainAll(items.map { it.id }.toSet())
+        failedIds.removeAll(validIds)
+
+        val newActiveIdx = if (prevActiveId != null) items.indexOfFirst { it.id == prevActiveId } else activeIndex
+        activeIndex = if (newActiveIdx in items.indices) newActiveIdx else items.lastIndex
+
+        mainHandler.post {
+            val exo = player ?: return@post
+            if (!isHlsMode && items.isNotEmpty()) {
+                val newIds = items.map { it.id }
+                if (newIds != queuedIds && exo.playbackState != Player.STATE_IDLE) {
+                    val savedPos = exo.currentPosition.coerceAtLeast(0L)
+                    val wasPlaying = exo.playWhenReady
+                    val dataSourceFactory = DefaultDataSource.Factory(context)
+                    val factory = ProgressiveMediaSource.Factory(dataSourceFactory)
+                    val sources = items.map { item ->
+                        factory.createMediaSource(
+                            MediaItem.Builder()
+                                .setMediaId(item.id)
+                                .setUri(Uri.parse(item.uriString))
+                                .build(),
+                        )
+                    }
+                    queuedIds = newIds
+                    val seekIdx = activeIndex.coerceIn(0, items.lastIndex)
+                    val sameActive = prevActiveId != null && items[seekIdx].id == prevActiveId
+                    exo.setMediaSources(sources, seekIdx, if (sameActive) savedPos else 0L)
+                    exo.prepare()
+                    exo.playWhenReady = wasPlaying
+                    _playbackState.update {
+                        it.copy(
+                            activeIndex = seekIdx,
+                            currentTitle = items[seekIdx].title,
+                        )
+                    }
+                } else if (activeIndex in items.indices) {
+                    _playbackState.update {
+                        it.copy(
+                            activeIndex = activeIndex,
+                            currentTitle = items[activeIndex].title,
+                        )
+                    }
+                }
+            }
         }
     }
 
     fun loadLocalVideo(items: List<PlaylistVideoItem>, index: Int, autoPlay: Boolean = true) {
         playlist = items
         if (items.isEmpty() || index !in items.indices) return
-        activeIndex = index
-        isHlsMode = false
-        val item = items[index]
-        mainHandler.post {
-            decodedFrames.set(0)
-            decoderErrors.set(0)
-            lastDecoderError = ""
-            val exo = ensurePlayer()
-            exo.repeatMode = if (endMode == PlaybackEndMode.LOOP) {
-                Player.REPEAT_MODE_ONE
-            } else {
-                Player.REPEAT_MODE_OFF
+
+        // If target clip is already flagged missing, jump directly to next healthy clip
+        val targetItem = items[index]
+        val resolvedIndex = if (targetItem.isMissing || targetItem.id in failedIds) {
+            val fallback = PlaylistController.findNextPlayableIndex(
+                items = items,
+                currentIndex = index,
+                failedIds = failedIds,
+                wrap = endMode == PlaybackEndMode.LOOP_ALL,
+            )
+            if (fallback < 0) {
+                onLog(LogLevel.ERROR, "Cannot play '${targetItem.title}' — file is missing or unsupported.")
+                onMissingOrBrokenItem(targetItem.id, "File unavailable")
+                return
             }
-            val dataSourceFactory = DefaultDataSource.Factory(context)
-            val mediaSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(Uri.parse(item.uriString)))
-            exo.setMediaSource(mediaSource)
-            exo.prepare()
-            exo.playWhenReady = autoPlay
+            onLog(LogLevel.WARN, "'${targetItem.title}' is unavailable; playing '${items[fallback].title}'.")
+            fallback
+        } else {
+            index
+        }
+
+        val item = items[resolvedIndex]
+        activeIndex = resolvedIndex
+        isHlsMode = false
+
+        mainHandler.post {
+            val exo = ensurePlayer()
+            exo.repeatMode = exoRepeatMode(endMode)
+            val newIds = items.map { it.id }
+
+            // Fast gapless seek when the playlist queue already matches ExoPlayer's timeline
+            if (newIds == queuedIds && exo.playbackState != Player.STATE_IDLE && exo.mediaItemCount == items.size) {
+                exo.seekTo(resolvedIndex, 0L)
+                exo.playWhenReady = autoPlay
+            } else {
+                decodedFrames.set(0)
+                decoderErrors.set(0)
+                lastDecoderError = ""
+                val dataSourceFactory = DefaultDataSource.Factory(context)
+                val factory = ProgressiveMediaSource.Factory(dataSourceFactory)
+                val sources = items.map { entry ->
+                    factory.createMediaSource(
+                        MediaItem.Builder()
+                            .setMediaId(entry.id)
+                            .setUri(Uri.parse(entry.uriString))
+                            .build(),
+                    )
+                }
+                queuedIds = newIds
+                exo.setMediaSources(sources, resolvedIndex, 0L)
+                exo.prepare()
+                exo.playWhenReady = autoPlay
+            }
+
             _playbackState.update {
                 it.copy(
                     isHlsMode = false,
-                    activeIndex = index,
+                    activeIndex = resolvedIndex,
                     currentTitle = item.title,
                     currentPositionMs = 0L,
                     durationMs = item.durationMs,
@@ -313,13 +452,11 @@ class LocalVideoEngine(
                     rotationDeg = item.rotationDeg,
                     isEnded = false,
                     endMode = endMode,
-                    decodedFrames = 0L,
-                    decoderErrors = 0L,
                     lastDecoderError = "",
                     statusText = "Loading ${item.title}…",
                 )
             }
-            onLog(LogLevel.INFO, "Loaded local video: ${item.title} (${item.orientationLabel}).")
+            onLog(LogLevel.INFO, "Queued playlist (${items.size}) → playing ${resolvedIndex + 1}: ${item.title} (${item.orientationLabel}).")
         }
     }
 
@@ -344,6 +481,7 @@ class LocalVideoEngine(
             decodedFrames.set(0)
             decoderErrors.set(0)
             lastDecoderError = ""
+            queuedIds = emptyList()
             val exo = ensurePlayer()
             exo.repeatMode = Player.REPEAT_MODE_OFF
             val httpFactory = DefaultHttpDataSource.Factory()
@@ -408,7 +546,13 @@ class LocalVideoEngine(
 
     fun playNext() {
         if (isHlsMode || playlist.isEmpty()) return
-        val next = PlaylistController.nextIndex(activeIndex, playlist.size, wrap = endMode == PlaybackEndMode.LOOP)
+        val wrap = endMode == PlaybackEndMode.LOOP_ALL
+        val next = PlaylistController.findNextPlayableIndex(
+            items = playlist,
+            currentIndex = activeIndex,
+            failedIds = failedIds,
+            wrap = wrap,
+        )
         if (next in playlist.indices) {
             loadLocalVideo(playlist, next, autoPlay = true)
         }
@@ -416,10 +560,15 @@ class LocalVideoEngine(
 
     fun playPrevious() {
         if (isHlsMode || playlist.isEmpty()) return
-        val prev = PlaylistController.previousIndex(activeIndex, playlist.size)
+        val wrap = endMode == PlaybackEndMode.LOOP_ALL
+        val prev = PlaylistController.previousIndex(activeIndex, playlist.size, wrap = wrap)
         if (prev in playlist.indices) {
             loadLocalVideo(playlist, prev, autoPlay = true)
         }
+    }
+
+    fun clearFailedFlags() {
+        failedIds.clear()
     }
 
     fun stopPlayback() {
@@ -427,6 +576,8 @@ class LocalVideoEngine(
             activeBroadcastFrameLoop = false
             mainHandler.removeCallbacks(frameCaptureRunnable)
             player?.stop()
+            queuedIds = emptyList()
+            lastValidBitmap = null
             _playbackState.update {
                 it.copy(
                     isPlaying = false,
@@ -454,23 +605,43 @@ class LocalVideoEngine(
                 player?.playWhenReady = true
             }
             is TrackEndAction.PlayIndex -> {
-                onLog(LogLevel.INFO, "Playlist advancing to item ${action.index + 1}/${playlist.size}.")
-                loadLocalVideo(playlist, action.index, autoPlay = true)
+                val safeIdx = PlaylistController.findNextPlayableIndex(
+                    items = playlist,
+                    currentIndex = activeIndex,
+                    failedIds = failedIds,
+                    wrap = endMode == PlaybackEndMode.LOOP_ALL,
+                )
+                if (safeIdx in playlist.indices) {
+                    onLog(LogLevel.INFO, "Playlist advancing to item ${safeIdx + 1}/${playlist.size}.")
+                    loadLocalVideo(playlist, safeIdx, autoPlay = true)
+                } else {
+                    onEndReached("Playlist completed (Stop-at-End)")
+                }
             }
             TrackEndAction.StopStream -> {
-                onLog(LogLevel.INFO, "Video ended (Stop-at-End) — finishing RTMP broadcast gracefully.")
-                onEndReached("Local video finished (Stop-at-End)")
+                onLog(LogLevel.INFO, "Playlist ended (Stop-at-End) — finishing RTMP broadcast gracefully.")
+                onEndReached("Local video playlist finished (Stop-at-End)")
             }
         }
     }
 
     private fun captureTextureFrame() {
-        val view = attachedTextureView ?: return
-        if (!view.isAvailable || view.width <= 0 || view.height <= 0) return
-        val bmp = runCatching { view.getBitmap(view.width.coerceAtMost(1280), view.height.coerceAtMost(1280)) }.getOrNull()
+        val view = attachedTextureView
+        val bmp = if (view != null && view.isAvailable && view.width > 0 && view.height > 0) {
+            runCatching { view.getBitmap(view.width.coerceAtMost(1280), view.height.coerceAtMost(1280)) }.getOrNull()
+        } else {
+            null
+        }
         if (bmp != null && !bmp.isRecycled) {
+            lastValidBitmap = bmp
             _previewBitmap.value = bmp
             onVideoFrame(bmp)
+        } else {
+            // Hold last valid frame during clip transitions to prevent black flash in H.264 stream
+            val held = lastValidBitmap
+            if (held != null && !held.isRecycled) {
+                onVideoFrame(held)
+            }
         }
     }
 
@@ -483,25 +654,55 @@ class LocalVideoEngine(
             attachedTextureView = null
             runCatching { player?.release() }
             player = null
+            queuedIds = emptyList()
+            lastValidBitmap = null
         }
     }
 
     companion object {
         /**
-         * Extracts real title, duration, resolution & rotation metadata from a picked local MP4 URI.
+         * Verifies a persisted content URI is still readable (handles moved/deleted/revoked files gracefully).
+         */
+        fun isUriAccessible(context: Context, uriString: String): Boolean {
+            if (uriString.isBlank()) return false
+            return runCatching {
+                val uri = Uri.parse(uriString)
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { true } ?: false
+            }.getOrDefault(false)
+        }
+
+        /**
+         * Extracts real title, duration, resolution, file size & rotation metadata from a picked local MP4 URI.
          */
         fun extractVideoMetadata(context: Context, uri: Uri): PlaylistVideoItem {
             var title = uri.lastPathSegment?.substringAfterLast('/') ?: "Local Video"
+            var sizeBytes = 0L
             runCatching {
-                context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                            if (nameIdx >= 0) {
-                                cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { title = it }
-                            }
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIdx >= 0) {
+                            cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { title = it }
+                        }
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
                         }
                     }
+                }
+            }
+            if (sizeBytes <= 0L) {
+                runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        if (afd.length > 0L) sizeBytes = afd.length
+                    }
+                }
             }
 
             var durationMs = 0L
@@ -510,6 +711,7 @@ class LocalVideoEngine(
             var rotationDeg = 0
             val itemId = UUID.randomUUID().toString()
             var thumbPath: String? = null
+            var missing = false
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -534,7 +736,7 @@ class LocalVideoEngine(
                     thumbPath = thumbFile.absolutePath
                 }
             } catch (_: Exception) {
-                // Keep safe defaults if container metadata is unreadable
+                missing = !isUriAccessible(context, uri.toString())
             } finally {
                 runCatching { retriever.release() }
             }
@@ -548,6 +750,8 @@ class LocalVideoEngine(
                 height = height,
                 rotationDeg = ((rotationDeg % 360) + 360) % 360,
                 thumbnailPath = thumbPath,
+                sizeBytes = sizeBytes,
+                isMissing = missing,
             )
         }
     }

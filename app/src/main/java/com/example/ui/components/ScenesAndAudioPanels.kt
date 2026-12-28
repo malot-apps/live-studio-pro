@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.ScreenShare
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.VolumeUp
@@ -69,6 +70,8 @@ import com.example.model.AudioMixSettings
 import com.example.model.NetworkHealth
 import com.example.model.OutputFormat
 import com.example.model.PipLayout
+import com.example.model.PlaybackEndMode
+import com.example.model.PlaylistVideoItem
 import com.example.model.RecordingState
 import com.example.model.RtmpSettings
 import com.example.model.StreamPreset
@@ -110,10 +113,13 @@ fun ScenesPanel(
     onQuickSource: (VideoSourceType) -> Unit,
     onQuickPickVideos: () -> Unit,
     onQuickScreenCapture: () -> Unit,
+    playlist: List<PlaylistVideoItem> = emptyList(),
+    onUpdateSceneConfig: (StudioScene) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<StudioScene?>(null) }
+    var configTarget by remember { mutableStateOf<StudioScene?>(null) }
     var nameDraft by remember { mutableStateOf("") }
 
     val activeScene = scenes.firstOrNull { it.id == activeSceneId }
@@ -227,21 +233,55 @@ fun ScenesPanel(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = scene.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (selected) StudioTextPrimary else StudioTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (selected) {
+                                Surface(
+                                    color = SignalCyan,
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(
+                                        text = "ACTIVE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ObsidianBg,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                            }
+                        }
+                        val linkedClip = scene.linkedPlaylistItemId?.let { id ->
+                            playlist.firstOrNull { it.id == id }?.title
+                        }
+                        val details = buildList {
+                            add(scene.sourceType.label)
+                            if (scene.sourceType == VideoSourceType.LOCAL_VIDEO) {
+                                add(scene.playbackEndMode.label)
+                                if (linkedClip != null) add(linkedClip)
+                            }
+                            add("${scene.layers.size}L")
+                            if (scene.pipLayout.isEnabled) add(scene.pipLayout.label)
+                        }.joinToString(" • ")
                         Text(
-                            text = scene.name,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = if (selected) StudioTextPrimary else StudioTextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${scene.sourceType.label} • ${scene.layers.size} layer(s)" +
-                                if (scene.pipLayout.isEnabled) " • ${scene.pipLayout.label}" else "",
+                            text = details,
                             style = MaterialTheme.typography.labelSmall,
                             color = StudioTextSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    IconButton(onClick = { configTarget = scene }) {
+                        Icon(Icons.Rounded.Tune, contentDescription = "Configure scene", tint = if (selected) SignalCyan else StudioTextSecondary, modifier = Modifier.size(18.dp))
                     }
                     IconButton(onClick = {
                         nameDraft = scene.name
@@ -449,6 +489,215 @@ fun ScenesPanel(
             },
         )
     }
+
+    configTarget?.let { target ->
+        SceneConfigDialog(
+            scene = target,
+            playlist = playlist,
+            onDismiss = { configTarget = null },
+            onSave = { updated ->
+                onUpdateSceneConfig(updated)
+                configTarget = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun SceneConfigDialog(
+    scene: StudioScene,
+    playlist: List<PlaylistVideoItem>,
+    onDismiss: () -> Unit,
+    onSave: (StudioScene) -> Unit,
+) {
+    var sourceType by remember(scene.id) { mutableStateOf(scene.sourceType) }
+    var endMode by remember(scene.id) { mutableStateOf(scene.playbackEndMode) }
+    var linkedClipId by remember(scene.id) { mutableStateOf(scene.linkedPlaylistItemId) }
+    var pipLayout by remember(scene.id) { mutableStateOf(scene.pipLayout) }
+    var format by remember(scene.id) { mutableStateOf(scene.outputFormat) }
+
+    val selectableSources = remember {
+        listOf(
+            VideoSourceType.LOCAL_VIDEO,
+            VideoSourceType.SCREEN_CAPTURE,
+            VideoSourceType.CAMERA_BACK,
+            VideoSourceType.CAMERA_FRONT,
+            VideoSourceType.HLS_STREAM,
+            VideoSourceType.IMAGE_MEDIA,
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ConsoleSurfaceHigh,
+        title = { Text("Configure '${scene.name}'", color = StudioTextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Video Source", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(selectableSources, key = { it.id }) { src ->
+                        val active = src == sourceType
+                        Surface(
+                            color = if (active) SignalCyan else ConsoleSurface,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { sourceType = src },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                Text(
+                                    text = src.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) ObsidianBg else StudioTextPrimary,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (sourceType == VideoSourceType.LOCAL_VIDEO) {
+                    Text("Playlist Playback Mode", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(PlaybackEndMode.entries, key = { it.id }) { mode ->
+                            val active = mode == endMode
+                            Surface(
+                                color = if (active) SignalCyan else ConsoleSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .clickable { endMode = mode },
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (active) ObsidianBg else StudioTextPrimary,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (playlist.isNotEmpty()) {
+                        Text("Start Clip (optional)", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item {
+                                val noneSelected = linkedClipId == null
+                                Surface(
+                                    color = if (noneSelected) SignalCyan else ConsoleSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (noneSelected) SignalCyan else ConsoleBorder),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clickable { linkedClipId = null },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                        Text(
+                                            text = "Keep Current",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (noneSelected) ObsidianBg else StudioTextPrimary,
+                                        )
+                                    }
+                                }
+                            }
+                            items(playlist, key = { it.id }) { clip ->
+                                val active = clip.id == linkedClipId
+                                Surface(
+                                    color = if (active) SignalCyan else ConsoleSurface,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clickable { linkedClipId = clip.id },
+                                ) {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                        Text(
+                                            text = clip.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (active) ObsidianBg else StudioTextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text("PiP / Split Layout", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(PipLayout.entries, key = { it.id }) { layout ->
+                        val active = layout == pipLayout
+                        Surface(
+                            color = if (active) SignalCyan else ConsoleSurface,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable { pipLayout = layout },
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp)) {
+                                Text(
+                                    text = layout.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) ObsidianBg else StudioTextPrimary,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text("Output Format (locked while live)", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutputFormat.entries.forEach { fmt ->
+                        val active = fmt == format
+                        Surface(
+                            color = if (active) SignalCyan else ConsoleSurface,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .clickable { format = fmt },
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = fmt.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (active) ObsidianBg else StudioTextPrimary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                onSave(
+                    scene.copy(
+                        sourceType = sourceType,
+                        playbackEndMode = endMode,
+                        linkedPlaylistItemId = if (sourceType == VideoSourceType.LOCAL_VIDEO) linkedClipId else null,
+                        pipLayout = pipLayout,
+                        outputFormat = format,
+                    ),
+                )
+            }) {
+                Text("Apply", color = SignalCyan, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = StudioTextSecondary)
+            }
+        },
+    )
 }
 
 @Composable

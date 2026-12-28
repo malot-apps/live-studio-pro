@@ -167,9 +167,11 @@ fun StudioScreen(
                 VerticalDivider(color = ConsoleBorder, thickness = 1.dp)
 
                 Column(modifier = Modifier.weight(1.25f).fillMaxHeight()) {
+                    val activeSceneLabel = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty()
                     StudioTopBar(
                         broadcastState = broadcastState,
                         activeSource = uiState.activeSource,
+                        activeSceneName = activeSceneLabel,
                         networkHealth = networkHealth,
                         recordingState = recordingState,
                         isFullscreen = false,
@@ -262,9 +264,11 @@ fun StudioScreen(
                         .fillMaxSize()
                         .padding(innerPadding),
                 ) {
+                    val activeSceneLabel = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty()
                     StudioTopBar(
                         broadcastState = broadcastState,
                         activeSource = uiState.activeSource,
+                        activeSceneName = activeSceneLabel,
                         networkHealth = networkHealth,
                         recordingState = recordingState,
                         isFullscreen = false,
@@ -366,9 +370,11 @@ private fun FullscreenPreviewLayout(
             .background(ObsidianBg)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
+        val activeSceneLabel = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty()
         StudioTopBar(
             broadcastState = broadcastState,
             activeSource = uiState.activeSource,
+            activeSceneName = activeSceneLabel,
             networkHealth = networkHealth,
             recordingState = recordingState,
             isFullscreen = true,
@@ -413,6 +419,7 @@ private fun FullscreenPreviewLayout(
 private fun StudioTopBar(
     broadcastState: BroadcastState,
     activeSource: VideoSourceType,
+    activeSceneName: String = "",
     networkHealth: NetworkHealth,
     recordingState: RecordingState,
     isFullscreen: Boolean,
@@ -512,7 +519,7 @@ private fun StudioTopBar(
                             is BroadcastState.Live -> "${broadcastState.bitrateKbps} kbps • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)} fps • ${broadcastState.framesSent} pkts"
                             is BroadcastState.Publishing -> "Publish.Start OK • Verifying media…"
                             is BroadcastState.Connecting -> "Handshake & RTMP connect…"
-                            else -> activeSource.label
+                            else -> if (activeSceneName.isNotBlank()) "$activeSceneName • ${activeSource.label}" else activeSource.label
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextSecondary,
@@ -807,6 +814,8 @@ private fun ActivePanelContent(
             },
             onQuickPickVideos = onPickLocalVideos,
             onQuickScreenCapture = onRequestScreenCapture,
+            playlist = uiState.playlist,
+            onUpdateSceneConfig = viewModel::updateSceneConfig,
             modifier = modifier,
         )
 
@@ -840,6 +849,9 @@ private fun ActivePanelContent(
             onNextVideo = viewModel::playNextVideo,
             onHlsUrlChange = viewModel::updateHlsUrlInput,
             onLoadHlsStream = viewModel::loadHlsStreamToStage,
+            onRenamePlaylistVideo = viewModel::renamePlaylistItem,
+            onReorderPlaylistVideo = viewModel::reorderPlaylistItem,
+            onRevalidatePlaylist = { viewModel.revalidatePlaylist(silent = false) },
             modifier = modifier,
         )
 

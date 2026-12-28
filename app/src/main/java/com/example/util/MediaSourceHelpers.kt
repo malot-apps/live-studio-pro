@@ -82,6 +82,7 @@ object PlaylistController {
         return when (endMode) {
             PlaybackEndMode.STOP_AT_END -> TrackEndAction.StopStream
             PlaybackEndMode.LOOP -> TrackEndAction.LoopCurrent
+            PlaybackEndMode.LOOP_ALL -> TrackEndAction.PlayIndex((safeIdx + 1) % totalCount)
             PlaybackEndMode.NEXT_IN_PLAYLIST -> {
                 if (safeIdx + 1 < totalCount) {
                     TrackEndAction.PlayIndex(safeIdx + 1)
@@ -104,9 +105,9 @@ object PlaylistController {
         }
     }
 
-    fun previousIndex(currentIndex: Int, totalCount: Int): Int {
+    fun previousIndex(currentIndex: Int, totalCount: Int, wrap: Boolean = false): Int {
         if (totalCount <= 0) return -1
-        if (currentIndex <= 0) return 0
+        if (currentIndex <= 0) return if (wrap) totalCount - 1 else 0
         return currentIndex - 1
     }
 
@@ -117,12 +118,50 @@ object PlaylistController {
     ): List<PlaylistVideoItem> {
         if (index !in items.indices) return items
         val target = if (moveUp) index - 1 else index + 1
-        if (target !in items.indices) return items
+        return reorderItem(items, index, target)
+    }
+
+    /**
+     * Moves an item from [fromIndex] to [toIndex] cleanly (used by drag-and-drop reordering).
+     */
+    fun reorderItem(
+        items: List<PlaylistVideoItem>,
+        fromIndex: Int,
+        toIndex: Int,
+    ): List<PlaylistVideoItem> {
+        if (fromIndex !in items.indices || toIndex !in items.indices || fromIndex == toIndex) return items
         val mutable = items.toMutableList()
-        val item = mutable.removeAt(index)
-        mutable.add(target, item)
+        val item = mutable.removeAt(fromIndex)
+        mutable.add(toIndex, item)
         return mutable
     }
+
+    /**
+     * Finds the next playable (non-missing, not in [failedIds]) video index starting after [currentIndex].
+     * Returns -1 when no healthy clip remains.
+     */
+    fun findNextPlayableIndex(
+        items: List<PlaylistVideoItem>,
+        currentIndex: Int,
+        failedIds: Set<String>,
+        wrap: Boolean,
+    ): Int {
+        if (items.isEmpty()) return -1
+        val count = items.size
+        val steps = if (wrap) count else (count - 1 - currentIndex).coerceAtLeast(0)
+        for (offset in 1..steps) {
+            val candidateIdx = if (wrap) (currentIndex + offset) % count else currentIndex + offset
+            if (candidateIdx !in items.indices) break
+            val candidate = items[candidateIdx]
+            if (!candidate.isMissing && candidate.id !in failedIds) {
+                return candidateIdx
+            }
+        }
+        return -1
+    }
+
+    fun totalDurationMs(items: List<PlaylistVideoItem>): Long =
+        items.sumOf { it.durationMs.coerceAtLeast(0L) }
 
     fun formatDurationMs(durationMs: Long): String {
         if (durationMs <= 0L) return "--:--"

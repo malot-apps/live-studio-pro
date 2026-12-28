@@ -201,7 +201,7 @@ class StudioPreferencesRepository(private val context: Context) {
         )
     }.getOrDefault(AudioMixSettings())
 
-    private fun encodeScenes(scenes: List<StudioScene>): String {
+    internal fun encodeScenes(scenes: List<StudioScene>): String {
         val arr = JSONArray()
         for (s in scenes) {
             arr.put(
@@ -217,6 +217,8 @@ class StudioPreferencesRepository(private val context: Context) {
                     put("panY", s.sourceTransform.panY.toDouble())
                     put("rotationDeg", s.sourceTransform.rotationDeg.toDouble())
                     put("flipHorizontal", s.sourceTransform.flipHorizontal)
+                    put("playbackEndMode", s.playbackEndMode.id)
+                    if (s.linkedPlaylistItemId != null) put("linkedPlaylistItemId", s.linkedPlaylistItemId)
                     put("layers", encodeLayers(s.layers))
                 },
             )
@@ -224,7 +226,7 @@ class StudioPreferencesRepository(private val context: Context) {
         return arr.toString()
     }
 
-    private fun decodeScenes(json: String, fallbackLayers: List<StudioLayer>): List<StudioScene> = runCatching {
+    internal fun decodeScenes(json: String, fallbackLayers: List<StudioLayer>): List<StudioScene> = runCatching {
         val arr = JSONArray(json)
         buildList {
             for (i in 0 until arr.length()) {
@@ -244,6 +246,8 @@ class StudioPreferencesRepository(private val context: Context) {
                             rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat(),
                             flipHorizontal = o.optBoolean("flipHorizontal", false),
                         ),
+                        playbackEndMode = PlaybackEndMode.fromId(o.optString("playbackEndMode")),
+                        linkedPlaylistItemId = o.optString("linkedPlaylistItemId").takeIf { it.isNotBlank() },
                         layers = o.optString("layers").takeIf { it.isNotBlank() }?.let { decodeLayers(it) } ?: fallbackLayers,
                     ),
                 )
@@ -251,7 +255,7 @@ class StudioPreferencesRepository(private val context: Context) {
         }
     }.getOrDefault(defaultScenes(fallbackLayers)).ifEmpty { defaultScenes(fallbackLayers) }
 
-    private fun encodePlaylist(items: List<PlaylistVideoItem>): String {
+    internal fun encodePlaylist(items: List<PlaylistVideoItem>): String {
         val array = JSONArray()
         for (item in items) {
             array.put(
@@ -263,6 +267,7 @@ class StudioPreferencesRepository(private val context: Context) {
                     put("width", item.width)
                     put("height", item.height)
                     put("rotationDeg", item.rotationDeg)
+                    put("sizeBytes", item.sizeBytes)
                     if (item.thumbnailPath != null) put("thumbnailPath", item.thumbnailPath)
                 },
             )
@@ -270,7 +275,7 @@ class StudioPreferencesRepository(private val context: Context) {
         return array.toString()
     }
 
-    private fun decodePlaylist(json: String): List<PlaylistVideoItem> = runCatching {
+    internal fun decodePlaylist(json: String): List<PlaylistVideoItem> = runCatching {
         val array = JSONArray(json)
         buildList {
             for (i in 0 until array.length()) {
@@ -286,6 +291,7 @@ class StudioPreferencesRepository(private val context: Context) {
                             width = obj.optInt("width", 0),
                             height = obj.optInt("height", 0),
                             rotationDeg = obj.optInt("rotationDeg", 0),
+                            sizeBytes = obj.optLong("sizeBytes", 0L),
                             thumbnailPath = obj.optString("thumbnailPath").takeIf { it.isNotBlank() },
                         ),
                     )

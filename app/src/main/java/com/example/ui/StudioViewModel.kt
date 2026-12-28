@@ -57,6 +57,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -131,6 +132,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.stopBroadcastGracefully(reason)
             _uiState.update { it.copy(statusBanner = "Stream finished cleanly: $reason") }
         },
+        onMissingOrBrokenItem = { id, reason ->
+            _uiState.update { state ->
+                val updated = state.playlist.map { item ->
+                    if (item.id == id) item.copy(isMissing = true) else item
+                }
+                state.copy(
+                    playlist = updated,
+                    statusBanner = "Skipped unavailable video ($reason).",
+                )
+            }
+            viewModelScope.launch { repository.savePlaylist(_uiState.value.playlist) }
+        },
         onLog = { level, message -> appendLog(level, message) },
     )
 
@@ -199,8 +212,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.setPlaybackEndModeLabel(saved.playbackEndMode.label)
             bgmEngine.setLoop(saved.audioMix.bgmLoop)
             bgmEngine.setVolume(saved.audioMix.bgmVolume, saved.audioMix.masterMuted)
+            appendLog(LogLevel.INFO, "Live Studio Pro v2.1 initialized (on-device processing).")
             localVideoEngine.setEndMode(saved.playbackEndMode)
             localVideoEngine.setPlaylist(saved.playlist)
+            if (saved.playlist.isNotEmpty()) {
+                revalidatePlaylist(silent = true)
+            }
             if (!saved.audioMix.bgmUriString.isNullOrBlank()) {
                 bgmEngine.loadTrack(saved.audioMix.bgmUriString, autoPlay = false)
             }
@@ -270,38 +287,96 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Scenes & PiP Layouts ---
 
+    private fun isCurrentlyBroadcasting(): Boolean {
+        val state = broadcastState.value
+        return state is BroadcastState.Live ||
+            state is BroadcastState.Publishing ||
+            state is BroadcastState.Connecting ||
+            state is BroadcastState.Reconnecting ||
+            state is BroadcastState.Preparing
+    }
+
     fun switchScene(sceneId: String) {
-        val scene = _uiState.value.scenes.firstOrNull { it.id == sceneId } ?: return
+        val state = _uiState.value
+        val scene = state.scenes.firstOrNull { it.id == sceneId } ?: return
+        val live = isCurrentlyBroadcasting()
+        // Never restart or resize the running H.264 encoder mid-broadcast; apply source/layout/overlays live
+        val effectiveFormat = if (live) state.outputFormat else scene.outputFormat
+        val formatLockedNote = if (live && scene.outputFormat != state.outputFormat) {
+            " (kept ${state.outputFormat.shortLabel} live to avoid RTMP reconnect)"
+        } else {
+            ""
+        }
+
         _uiState.update {
             it.copy(
                 activeSceneId = scene.id,
-                outputFormat = scene.outputFormat,
+                outputFormat = effectiveFormat,
                 pipLayout = scene.pipLayout,
                 pipScale = scene.pipScale,
                 sourceTransform = scene.sourceTransform,
                 layers = scene.layers,
                 selectedLayerId = scene.layers.firstOrNull()?.id,
-                statusBanner = "Switched to scene: ${scene.name}",
+                playbackEndMode = scene.playbackEndMode,
+                statusBanner = "Scene active: ${scene.name}$formatLockedNote",
             )
         }
         broadcastEngine.currentLayers = scene.layers
         broadcastEngine.currentTransform = scene.sourceTransform
         broadcastEngine.currentPipLayout = scene.pipLayout
         broadcastEngine.currentPipScale = scene.pipScale
-        if (scene.sourceType != VideoSourceType.NONE && scene.sourceType != VideoSourceType.SCREEN_CAPTURE) {
-            setActiveSource(scene.sourceType)
+        broadcastEngine.setPlaybackEndModeLabel(scene.playbackEndMode.label)
+        localVideoEngine.setEndMode(scene.playbackEndMode)
+
+        when (scene.sourceType) {
+            VideoSourceType.LOCAL_VIDEO -> {
+                val targetClipIdx = scene.linkedPlaylistItemId?.let { id ->
+                    state.playlist.indexOfFirst { it.id == id }
+                }?.takeIf { it >= 0 }
+                if (targetClipIdx != null &&
+                    (state.activeSource != VideoSourceType.LOCAL_VIDEO || videoPlaybackState.value.activeIndex != targetClipIdx)
+                ) {
+                    playPlaylistItem(targetClipIdx)
+                } else if (state.activeSource != VideoSourceType.LOCAL_VIDEO && state.playlist.isNotEmpty()) {
+                    setActiveSource(VideoSourceType.LOCAL_VIDEO)
+                    localVideoEngine.play()
+                }
+            }
+            VideoSourceType.SCREEN_CAPTURE -> {
+                if (!isScreenCaptureActive.value) {
+                    _uiState.update {
+                        it.copy(statusBanner = "Scene '${scene.name}' uses Screen Share — tap Screen in Sources to start capture.")
+                    }
+                }
+            }
+            VideoSourceType.NONE -> { /* Keep current input running */ }
+            else -> {
+                if (state.activeSource != scene.sourceType) {
+                    setActiveSource(scene.sourceType)
+                }
+            }
         }
+
         viewModelScope.launch {
             repository.saveScenes(_uiState.value.scenes, scene.id)
             repository.saveLayers(scene.layers)
-            repository.saveOutputFormat(scene.outputFormat)
+            repository.savePlaybackEndMode(scene.playbackEndMode)
+            if (!live) repository.saveOutputFormat(effectiveFormat)
         }
-        appendLog(LogLevel.OK, "Scene switched live → '${scene.name}'.")
+        appendLog(
+            LogLevel.OK,
+            if (live) {
+                "Seamless live switch → '${scene.name}' (RTMP connection kept alive)$formatLockedNote."
+            } else {
+                "Scene switched → '${scene.name}'."
+            },
+        )
     }
 
     fun saveCurrentToScene() {
         val state = _uiState.value
         val activeId = state.activeSceneId
+        val activeClipId = state.playlist.getOrNull(videoPlaybackState.value.activeIndex)?.id
         val updated = state.scenes.map { s ->
             if (s.id == activeId) {
                 s.copy(
@@ -311,6 +386,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     outputFormat = state.outputFormat,
                     sourceTransform = state.sourceTransform,
                     layers = state.layers,
+                    playbackEndMode = state.playbackEndMode,
+                    linkedPlaylistItemId = if (state.activeSource == VideoSourceType.LOCAL_VIDEO) activeClipId else s.linkedPlaylistItemId,
                 )
             } else {
                 s
@@ -318,11 +395,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         _uiState.update { it.copy(scenes = updated, statusBanner = "Saved current layout to active scene.") }
         viewModelScope.launch { repository.saveScenes(updated, activeId) }
-        appendLog(LogLevel.OK, "Active scene updated with current source, PiP & layers.")
+        appendLog(LogLevel.OK, "Active scene updated with current source, playback mode, PiP & layers.")
+    }
+
+    fun updateSceneConfig(updatedScene: StudioScene) {
+        val state = _uiState.value
+        val updatedList = state.scenes.map { if (it.id == updatedScene.id) updatedScene else it }
+        _uiState.update { it.copy(scenes = updatedList) }
+        viewModelScope.launch { repository.saveScenes(updatedList, state.activeSceneId) }
+        appendLog(LogLevel.OK, "Updated scene configuration for '${updatedScene.name}'.")
+        if (updatedScene.id == state.activeSceneId) {
+            switchScene(updatedScene.id)
+        }
     }
 
     fun addScene(name: String) {
         val state = _uiState.value
+        val activeClipId = state.playlist.getOrNull(videoPlaybackState.value.activeIndex)?.id
         val newScene = StudioScene(
             id = UUID.randomUUID().toString(),
             name = name.trim().ifBlank { "Scene ${state.scenes.size + 1}" },
@@ -332,6 +421,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             outputFormat = state.outputFormat,
             sourceTransform = state.sourceTransform,
             layers = state.layers,
+            playbackEndMode = state.playbackEndMode,
+            linkedPlaylistItemId = if (state.activeSource == VideoSourceType.LOCAL_VIDEO) activeClipId else null,
         )
         val updated = state.scenes + newScene
         _uiState.update { it.copy(scenes = updated, activeSceneId = newScene.id) }
@@ -589,8 +680,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun removePlaylistItem(id: String) {
         val current = _uiState.value.playlist
+        val removed = current.firstOrNull { it.id == id }
         val removedIdx = current.indexOfFirst { it.id == id }
         val updated = current.filterNot { it.id == id }
+        removed?.thumbnailPath?.let { path -> runCatching { File(path).delete() } }
         _uiState.update { it.copy(playlist = updated) }
         localVideoEngine.setPlaylist(updated)
         viewModelScope.launch { repository.savePlaylist(updated) }
@@ -601,12 +694,64 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun renamePlaylistItem(id: String, newTitle: String) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isBlank()) return
+        val updated = _uiState.value.playlist.map { item ->
+            if (item.id == id) item.copy(title = trimmed) else item
+        }
+        _uiState.update { it.copy(playlist = updated) }
+        localVideoEngine.setPlaylist(updated)
+        viewModelScope.launch { repository.savePlaylist(updated) }
+        appendLog(LogLevel.INFO, "Renamed playlist item to '$trimmed'.")
+    }
+
     fun movePlaylistItem(index: Int, moveUp: Boolean) {
         val updated = PlaylistController.moveItem(_uiState.value.playlist, index, moveUp)
         if (updated === _uiState.value.playlist) return
         _uiState.update { it.copy(playlist = updated) }
         localVideoEngine.setPlaylist(updated)
         viewModelScope.launch { repository.savePlaylist(updated) }
+    }
+
+    fun reorderPlaylistItem(fromIndex: Int, toIndex: Int) {
+        val updated = PlaylistController.reorderItem(_uiState.value.playlist, fromIndex, toIndex)
+        if (updated === _uiState.value.playlist) return
+        _uiState.update { it.copy(playlist = updated) }
+        localVideoEngine.setPlaylist(updated)
+        viewModelScope.launch { repository.savePlaylist(updated) }
+    }
+
+    fun revalidatePlaylist(silent: Boolean = false) {
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val current = _uiState.value.playlist
+            if (current.isEmpty()) return@launch
+            val checked = withContext(Dispatchers.IO) {
+                current.map { item ->
+                    item.copy(isMissing = !LocalVideoEngine.isUriAccessible(ctx, item.uriString))
+                }
+            }
+            val missingCount = checked.count { it.isMissing }
+            _uiState.update { state ->
+                val banner = when {
+                    silent && missingCount == 0 -> state.statusBanner
+                    missingCount > 0 -> "$missingCount playlist file(s) unavailable — will auto-skip during playback."
+                    else -> "All ${checked.size} playlist file(s) verified ready."
+                }
+                state.copy(playlist = checked, statusBanner = banner)
+            }
+            if (missingCount == 0) {
+                localVideoEngine.clearFailedFlags()
+            }
+            localVideoEngine.setPlaylist(checked)
+            repository.savePlaylist(checked)
+            if (missingCount > 0) {
+                appendLog(LogLevel.WARN, "$missingCount playlist file(s) missing or permission revoked.")
+            } else if (!silent) {
+                appendLog(LogLevel.OK, "Verified all ${checked.size} playlist video(s) accessible.")
+            }
+        }
     }
 
     fun setPlaybackEndMode(mode: PlaybackEndMode) {

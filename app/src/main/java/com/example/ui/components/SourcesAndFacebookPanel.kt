@@ -110,6 +110,9 @@ fun SourcesPanel(
     onNextVideo: () -> Unit = {},
     onHlsUrlChange: (String) -> Unit = {},
     onLoadHlsStream: () -> Unit = {},
+    onRenamePlaylistVideo: (String, String) -> Unit = { _, _ -> },
+    onReorderPlaylistVideo: (Int, Int) -> Unit = { _, _ -> },
+    onRevalidatePlaylist: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -196,6 +199,9 @@ fun SourcesPanel(
                 onSeekTo = onSeekVideoTo,
                 onPrevVideo = onPrevVideo,
                 onNextVideo = onNextVideo,
+                onRenameVideo = onRenamePlaylistVideo,
+                onReorderVideo = onReorderPlaylistVideo,
+                onRevalidatePlaylist = onRevalidatePlaylist,
             )
         }
 

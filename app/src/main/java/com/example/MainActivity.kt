@@ -118,16 +118,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Zero-permission Android Photo Picker for Local MP4 videos / playlist
+                // Android Storage Access Framework (SAF) picker for durable MP4 playlist persistence across restarts
                 val localVideoPicker = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20),
+                    contract = ActivityResultContracts.OpenMultipleDocuments(),
                 ) { uris ->
                     if (uris.isNotEmpty()) {
                         uris.forEach { uri ->
                             runCatching {
                                 contentResolver.takePersistableUriPermission(
                                     uri,
-                                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
                                 )
                             }
                         }
@@ -212,9 +212,7 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onPickLocalVideos = {
-                        localVideoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly),
-                        )
+                        localVideoPicker.launch(arrayOf("video/mp4", "video/*"))
                     },
                     onPickImageForLayer = { type ->
                         pendingLayerImageType = type

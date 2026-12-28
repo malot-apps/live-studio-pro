@@ -62,8 +62,9 @@ enum class VideoSourceType(val id: String, val label: String, val shortLabel: St
 
 enum class PlaybackEndMode(val id: String, val label: String, val description: String) {
     STOP_AT_END("stop", "Stop at End", "Gracefully closes RTMP stream when video ends"),
-    LOOP("loop", "Loop", "Repeats current video continuously"),
-    NEXT_IN_PLAYLIST("next", "Next Track", "Advances playlist; stops cleanly after last item");
+    LOOP("loop", "Loop One", "Repeats the current video continuously"),
+    LOOP_ALL("loop_all", "Loop All", "Plays every video sequentially and wraps back to item 1"),
+    NEXT_IN_PLAYLIST("next", "Play Once", "Advances playlist; stops cleanly after the last video");
 
     companion object {
         fun fromId(id: String?): PlaybackEndMode = entries.firstOrNull { it.id == id } ?: STOP_AT_END
@@ -148,6 +149,8 @@ data class PlaylistVideoItem(
     val height: Int = 0,
     val rotationDeg: Int = 0,
     val thumbnailPath: String? = null,
+    val sizeBytes: Long = 0L,
+    val isMissing: Boolean = false,
 ) {
     val displayWidth: Int
         get() = if (rotationDeg == 90 || rotationDeg == 270) height else width
@@ -164,6 +167,17 @@ data class PlaylistVideoItem(
             displayHeight > displayWidth -> "Portrait ${displayWidth}×${displayHeight}"
             displayWidth == displayHeight -> "Square ${displayWidth}×${displayHeight}"
             else -> "Landscape ${displayWidth}×${displayHeight}"
+        }
+
+    val resolutionShort: String
+        get() = if (displayWidth > 0 && displayHeight > 0) "${displayWidth}×${displayHeight}" else "—"
+
+    val fileSizeLabel: String
+        get() = when {
+            sizeBytes <= 0L -> ""
+            sizeBytes < 1024L -> "$sizeBytes B"
+            sizeBytes < 1024L * 1024L -> "${sizeBytes / 1024L} KB"
+            else -> String.format(java.util.Locale.US, "%.1f MB", sizeBytes / (1024.0 * 1024.0))
         }
 }
 
@@ -275,6 +289,8 @@ data class StudioScene(
     val outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
     val sourceTransform: SourceTransform = SourceTransform(),
     val layers: List<StudioLayer> = emptyList(),
+    val playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
+    val linkedPlaylistItemId: String? = null,
 )
 
 @Immutable
