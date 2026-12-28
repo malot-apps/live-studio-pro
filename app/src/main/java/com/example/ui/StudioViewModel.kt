@@ -20,7 +20,9 @@ import com.example.data.StudioPreferencesRepository
 import com.example.model.AudioMixSettings
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
+import com.example.model.CaptureAudioSource
 import com.example.model.ConnectionProbeResult
+import com.example.model.FacebookCaptureMode
 import com.example.model.FacebookEmbedAnalysis
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
@@ -36,6 +38,7 @@ import com.example.model.RecordingState
 import com.example.model.RtmpSettings
 import com.example.model.ScheduleAction
 import com.example.model.ScheduledStreamState
+import com.example.model.ScreenCaptureState
 import com.example.model.SourceTransform
 import com.example.model.StreamPreset
 import com.example.model.StudioLayer
@@ -81,6 +84,8 @@ data class StudioUiState(
     val facebookInput: String = "",
     val facebookAnalysis: FacebookEmbedAnalysis = FacebookEmbedParser.analyze(""),
     val facebookEmbedLoadedUrl: String? = null,
+    val facebookCaptureMode: FacebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
+    val captureAudioSource: CaptureAudioSource = CaptureAudioSource.APP_AND_MIC,
     val showSafeGrid: Boolean = true,
     val isFullscreenPreview: Boolean = false,
     val isMicMuted: Boolean = false,
@@ -114,6 +119,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val broadcastState: StateFlow<BroadcastState> = broadcastEngine.broadcastState
     val screenPreviewBitmap: StateFlow<Bitmap?> = broadcastEngine.screenPreviewBitmap
     val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
+    val screenCaptureState: StateFlow<ScreenCaptureState> = broadcastEngine.screenCaptureState
     val networkHealth: StateFlow<NetworkHealth> = networkMonitor.networkHealth
     val recordingState: StateFlow<RecordingState> = broadcastEngine.recordingState
     val recordings: StateFlow<List<RecordedVideoItem>> = broadcastEngine.recordings
@@ -167,12 +173,36 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         networkMonitor.start()
+        broadcastEngine.onScreenCaptureStoppedBySystem = {
+            _uiState.update { state ->
+                val fallbackSource = if (state.activeSource == VideoSourceType.SCREEN_CAPTURE) {
+                    if (!state.facebookEmbedLoadedUrl.isNullOrBlank()) VideoSourceType.FACEBOOK_EMBED else VideoSourceType.NONE
+                } else {
+                    state.activeSource
+                }
+                state.copy(
+                    activeSource = fallbackSource,
+                    statusBanner = "Screen capture ended by system. Tap Start Live Screen Capture to resume.",
+                )
+            }
+            broadcastEngine.setActiveSourceMode(
+                isCamera = false,
+                isImage = false,
+                isLocalOrHls = false,
+                sourceModeId = _uiState.value.activeSource.id,
+            )
+        }
         BroadcastForegroundService.onStopRequested = {
             localVideoEngine.setBroadcastFrameCapture(false)
             broadcastEngine.stopBroadcast()
             broadcastEngine.stopScreenCapture()
         }
-        appendLog(LogLevel.INFO, "Live Studio Pro v2.0 initialized (on-device processing).")
+        BroadcastForegroundService.onServiceFailed = { errMsg ->
+            BroadcastForegroundService.onServiceReady = null
+            broadcastEngine.reportScreenCaptureError("Foreground service blocked: $errMsg")
+            _uiState.update { it.copy(statusBanner = "Capture service failed: $errMsg") }
+        }
+        appendLog(LogLevel.INFO, "Live Studio Pro v2.2 initialized (on-device processing).")
 
         viewModelScope.launch {
             val saved = repository.configFlow.first()
@@ -265,7 +295,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setActiveSource(source: VideoSourceType) {
-        if (source != VideoSourceType.SCREEN_CAPTURE && isScreenCaptureActive.value) {
+        // Keep an active MediaProjection session alive when toggling back to Facebook Preview mode
+        if (source != VideoSourceType.SCREEN_CAPTURE &&
+            source != VideoSourceType.FACEBOOK_EMBED &&
+            isScreenCaptureActive.value
+        ) {
             broadcastEngine.stopScreenCapture()
         }
         val isLocalOrHls = source == VideoSourceType.LOCAL_VIDEO || source == VideoSourceType.HLS_STREAM
@@ -275,7 +309,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             localVideoEngine.setBroadcastFrameCapture(true, _uiState.value.rtmpSettings.fps)
         }
-        _uiState.update { it.copy(activeSource = source) }
+        _uiState.update {
+            it.copy(
+                activeSource = source,
+                facebookCaptureMode = if (source == VideoSourceType.FACEBOOK_EMBED) {
+                    FacebookCaptureMode.PREVIEW_ONLY
+                } else {
+                    it.facebookCaptureMode
+                },
+            )
+        }
         broadcastEngine.setActiveSourceMode(
             isCamera = source == VideoSourceType.CAMERA_BACK || source == VideoSourceType.CAMERA_FRONT,
             isImage = source == VideoSourceType.IMAGE_MEDIA,
@@ -816,18 +859,53 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun setCaptureAudioSource(source: CaptureAudioSource) {
+        _uiState.update { it.copy(captureAudioSource = source) }
+        broadcastEngine.currentCaptureAudioSource = source
+        appendLog(LogLevel.INFO, "Capture audio routing set to ${source.label}.")
+    }
+
+    fun onScreenCaptureConsentLaunching() {
+        broadcastEngine.setScreenCaptureRequestingConsent()
+    }
+
+    fun onScreenCapturePermissionDenied() {
+        broadcastEngine.reportScreenCaptureConsentDenied()
+        _uiState.update { it.copy(statusBanner = "Screen capture permission denied. Live Input cannot start without user consent.") }
+    }
+
+    fun onCaptureMicPermissionDenied() {
+        appendLog(LogLevel.WARN, "RECORD_AUDIO permission denied — Screen Capture will run video-only (no mic or Android 10+ app audio).")
+        _uiState.update { it.copy(statusBanner = "Audio permission denied — Screen Capture will record video only.") }
+    }
+
     fun onScreenCaptureResult(resultCode: Int, data: Intent) {
         val ctx = getApplication<Application>()
         BroadcastForegroundService.onServiceReady = {
             BroadcastForegroundService.onServiceReady = null
-            broadcastEngine.startScreenCapture(resultCode, data, _uiState.value.outputFormat)
-            _uiState.update { it.copy(activeSource = VideoSourceType.SCREEN_CAPTURE) }
-            broadcastEngine.setActiveSourceMode(
-                isCamera = false,
-                isImage = false,
-                isLocalOrHls = false,
-                sourceModeId = VideoSourceType.SCREEN_CAPTURE.id,
-            )
+            val ok = broadcastEngine.startScreenCapture(resultCode, data, _uiState.value.outputFormat)
+            if (ok) {
+                _uiState.update {
+                    it.copy(
+                        activeSource = VideoSourceType.SCREEN_CAPTURE,
+                        facebookCaptureMode = FacebookCaptureMode.LIVE_SCREEN_CAPTURE,
+                        statusBanner = "Live Screen Capture active — display your permitted video to stream it.",
+                    )
+                }
+                broadcastEngine.setActiveSourceMode(
+                    isCamera = false,
+                    isImage = false,
+                    isLocalOrHls = false,
+                    sourceModeId = VideoSourceType.SCREEN_CAPTURE.id,
+                )
+            } else {
+                _uiState.update {
+                    it.copy(statusBanner = broadcastEngine.screenCaptureState.value.lastError.ifBlank { "Unable to start Screen Capture." })
+                }
+                if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing && !recordingState.value.isRecording) {
+                    BroadcastForegroundService.stop(ctx)
+                }
+            }
         }
         BroadcastForegroundService.start(
             context = ctx,
@@ -839,9 +917,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopScreenCapture() {
-        broadcastEngine.stopScreenCapture()
+        broadcastEngine.stopScreenCapture(stoppedBySystem = false)
         if (_uiState.value.activeSource == VideoSourceType.SCREEN_CAPTURE) {
-            _uiState.update { it.copy(activeSource = VideoSourceType.NONE) }
+            _uiState.update {
+                it.copy(
+                    activeSource = VideoSourceType.NONE,
+                    statusBanner = "Screen Capture stopped.",
+                )
+            }
         }
         if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing && !recordingState.value.isRecording) {
             BroadcastForegroundService.stop(getApplication())
@@ -881,6 +964,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     // --- Facebook Live URL / Embed ---
 
+    fun setFacebookCaptureMode(mode: FacebookCaptureMode) {
+        _uiState.update { it.copy(facebookCaptureMode = mode) }
+        appendLog(LogLevel.INFO, "Facebook source mode switched to ${mode.label}.")
+    }
+
     fun updateFacebookInput(raw: String) {
         val analysis = FacebookEmbedParser.analyze(raw)
         _uiState.update { it.copy(facebookInput = raw, facebookAnalysis = analysis) }
@@ -899,7 +987,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 facebookEmbedLoadedUrl = url,
+                facebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
                 activeSource = VideoSourceType.FACEBOOK_EMBED,
+                statusBanner = "Facebook Preview loaded (NOT encoded into RTMP — switch to Live Input to capture).",
             )
         }
         broadcastEngine.setActiveSourceMode(
@@ -908,7 +998,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isLocalOrHls = false,
             sourceModeId = VideoSourceType.FACEBOOK_EMBED.id,
         )
-        appendLog(LogLevel.WARN, "Facebook embed loaded in sandboxed WebView (subject to X-Frame-Options/login limits).")
+        appendLog(LogLevel.WARN, "Facebook embed loaded in Preview-Only WebView (NOT sent to RTMP stream). Use Live Input (Screen Capture) for permitted live video.")
     }
 
     // --- Layers ---
@@ -1234,6 +1324,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val state = _uiState.value
+        if (state.activeSource == VideoSourceType.FACEBOOK_EMBED && !isScreenCaptureActive.value) {
+            _uiState.update {
+                it.copy(
+                    activeTab = StudioTab.SOURCES,
+                    facebookCaptureMode = FacebookCaptureMode.LIVE_SCREEN_CAPTURE,
+                    statusBanner = "Facebook Embed is Preview-Only. Start Live Screen Capture before going live.",
+                )
+            }
+            appendLog(LogLevel.WARN, "Go Live blocked: Facebook Embed is Preview-Only without active MediaProjection capture.")
+            return
+        }
         if (!state.rtmpSettings.isConfigured) {
             _uiState.update {
                 it.copy(
@@ -1299,7 +1400,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         scheduleJob?.cancel()
         networkMonitor.stop()
         bgmEngine.release()
+        broadcastEngine.onScreenCaptureStoppedBySystem = null
         BroadcastForegroundService.onStopRequested = null
+        BroadcastForegroundService.onServiceFailed = null
+        BroadcastForegroundService.onServiceReady = null
         localVideoEngine.release()
         broadcastEngine.release()
         super.onCleared()

@@ -68,6 +68,8 @@ import com.example.model.RecordingState
 import com.example.model.RtmpSettings
 import com.example.model.ScheduleAction
 import com.example.model.ScheduledStreamState
+import com.example.model.ScreenCaptureState
+import com.example.model.ScreenCaptureStatus
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurfaceHigh
 import com.example.ui.theme.ConsoleSurfaceHighest
@@ -103,6 +105,7 @@ fun StreamPanel(
     onDeleteRecording: (String) -> Unit = {},
     onScheduleStream: (Int, ScheduleAction, String) -> Unit = { _, _, _ -> },
     onCancelSchedule: () -> Unit = {},
+    screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
     modifier: Modifier = Modifier,
 ) {
     var showStreamKey by remember { mutableStateOf(false) }
@@ -458,6 +461,34 @@ fun StreamPanel(
                         TelemetryTile("DECODED", "${diag?.decoderFrames ?: 0}", Modifier.weight(1f))
                         TelemetryTile("DEC ERRS", "${diag?.decoderErrors ?: 0}", Modifier.weight(1f), valueColor = if ((diag?.decoderErrors ?: 0) > 0) TallyLive else StudioTextPrimary)
                         TelemetryTile("GOP / SRC", "${diag?.keyframeIntervalSec ?: rtmpSettings.safeKeyframeIntervalSec()}s • ${diag?.activeSourceMode?.ifBlank { "—" } ?: "—"}", Modifier.weight(1f))
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        val captureColor = when (screenCaptureState.status) {
+                            ScreenCaptureStatus.CAPTURING -> SignalEmerald
+                            ScreenCaptureStatus.PROTECTED_OR_BLANK,
+                            ScreenCaptureStatus.DENIED,
+                            ScreenCaptureStatus.ERROR,
+                            -> TallyLive
+                            ScreenCaptureStatus.STARTING,
+                            ScreenCaptureStatus.REQUESTING_CONSENT,
+                            ScreenCaptureStatus.WAITING_FIRST_FRAME,
+                            ScreenCaptureStatus.STOPPED_BY_SYSTEM,
+                            -> SignalAmber
+                            ScreenCaptureStatus.IDLE -> StudioTextSecondary
+                        }
+                        TelemetryTile(
+                            label = "CAPTURE",
+                            value = screenCaptureState.status.label,
+                            modifier = Modifier.weight(1f),
+                            valueColor = captureColor,
+                        )
+                        TelemetryTile(
+                            label = "AUDIO SRC",
+                            value = diag?.audioCaptureStatus?.ifBlank { screenCaptureState.audioStatusText } ?: screenCaptureState.audioStatusText,
+                            modifier = Modifier.weight(1.5f),
+                            valueColor = if (screenCaptureState.internalAudioActive) SignalEmerald else StudioTextSecondary,
+                        )
                     }
 
                     if (diag != null) {

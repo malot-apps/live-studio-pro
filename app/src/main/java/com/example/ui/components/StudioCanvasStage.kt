@@ -89,6 +89,8 @@ import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
 import com.example.model.PipLayout
+import com.example.model.ScreenCaptureState
+import com.example.model.ScreenCaptureStatus
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
 import com.example.model.VideoSourceType
@@ -97,6 +99,7 @@ import com.example.ui.theme.ConsoleSurface
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCyan
+import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.StudioTextPrimary
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.theme.TallyLive
@@ -132,6 +135,7 @@ fun StudioCanvasStage(
     pipLayout: PipLayout = PipLayout.NONE,
     pipScale: Float = 0.28f,
     broadcastState: BroadcastState = BroadcastState.Idle,
+    screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -400,7 +404,75 @@ fun StudioCanvasStage(
                 is BroadcastState.Reconnecting -> {
                     StageStatusBadge("RETRY ${broadcastState.retryInSec}s", SignalAmber, Modifier.align(Alignment.TopEnd).padding(6.dp))
                 }
-                else -> Unit
+                else -> {
+                    when {
+                        activeSource == VideoSourceType.FACEBOOK_EMBED && !facebookEmbedUrl.isNullOrBlank() -> {
+                            StageStatusBadge(
+                                label = "PREVIEW ONLY • NOT LIVE",
+                                accent = SignalAmber,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .testTag("stage_preview_only_badge"),
+                            )
+                        }
+                        activeSource == VideoSourceType.SCREEN_CAPTURE && screenCaptureState.status == ScreenCaptureStatus.PROTECTED_OR_BLANK -> {
+                            StageStatusBadge(
+                                label = "PROTECTED / BLANK",
+                                accent = TallyLive,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .testTag("stage_drm_badge"),
+                            )
+                        }
+                        activeSource == VideoSourceType.SCREEN_CAPTURE && screenCaptureState.isActive -> {
+                            StageStatusBadge(
+                                label = "LIVE CAPTURE • ${screenCaptureState.framesCaptured}f",
+                                accent = SignalEmerald,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .testTag("stage_live_capture_badge"),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // DRM / FLAG_SECURE warning overlay on stage when Android returns consecutive blank frames
+            if (activeSource == VideoSourceType.SCREEN_CAPTURE &&
+                screenCaptureState.status == ScreenCaptureStatus.PROTECTED_OR_BLANK
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = ObsidianBg.copy(alpha = 0.9f),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, TallyLive),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(8.dp)
+                        .testTag("stage_drm_warning_overlay"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = TallyLive,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "DRM / FLAG_SECURE or blank surface detected — Android blocks capture of protected content",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TallyLive,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             // Honest notice chip when Facebook Embed WebView is active
@@ -424,7 +496,7 @@ fun StudioCanvasStage(
                             modifier = Modifier.size(13.dp),
                         )
                         Text(
-                            text = "Preview only • Not captured by RTMP stream",
+                            text = "Preview only • Switch to Live Input (Screen Capture) to stream",
                             style = MaterialTheme.typography.labelSmall,
                             color = SignalAmber,
                             maxLines = 1,
@@ -906,9 +978,19 @@ private fun FacebookSafeWebView(
     modifier: Modifier = Modifier,
 ) {
     var loadError by remember(pluginUrl) { mutableStateOf<String?>(null) }
+    var pageStatus by remember(pluginUrl) { mutableStateOf("Loading…") }
     val safeHtml = remember(pluginUrl) { FacebookEmbedParser.buildSafeEmbedHtml(pluginUrl) }
     val allowedHosts = remember {
-        setOf("facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch", "www.fb.watch")
+        setOf(
+            "facebook.com",
+            "www.facebook.com",
+            "m.facebook.com",
+            "web.facebook.com",
+            "fb.watch",
+            "www.fb.watch",
+            "fb.gg",
+            "www.fb.gg",
+        )
     }
 
     Box(modifier = modifier) {
@@ -943,24 +1025,57 @@ private fun FacebookSafeWebView(
                             return !(scheme == "https" && host != null && host in allowedHosts)
                         }
 
+                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            pageStatus = "Loading…"
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            if (loadError == null) {
+                                pageStatus = "Loaded (Preview Only)"
+                            }
+                        }
+
                         override fun onReceivedError(
                             view: WebView?,
                             request: WebResourceRequest?,
                             error: WebResourceError?,
                         ) {
                             if (request?.isForMainFrame == true) {
+                                pageStatus = "Blocked / Error"
                                 loadError = error?.description?.toString() ?: "Unable to load Facebook embed."
                             }
                         }
                     }
+                    tag = safeHtml
                     loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
                 }
             },
             update = { webView ->
-                webView.loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                if (webView.tag != safeHtml) {
+                    webView.tag = safeHtml
+                    webView.loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                }
             },
             modifier = Modifier.fillMaxSize(),
         )
+        Surface(
+            color = ObsidianBg.copy(alpha = 0.72f),
+            shape = RoundedCornerShape(4.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(start = 6.dp, bottom = 32.dp),
+        ) {
+            Text(
+                text = pageStatus,
+                style = MaterialTheme.typography.labelSmall,
+                color = when {
+                    loadError != null -> TallyLive
+                    pageStatus.startsWith("Loaded") -> SignalEmerald
+                    else -> StudioTextSecondary
+                },
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+        }
         loadError?.let { err ->
             Surface(
                 color = ObsidianBg.copy(alpha = 0.9f),

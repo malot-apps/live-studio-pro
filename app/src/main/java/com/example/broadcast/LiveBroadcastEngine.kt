@@ -7,7 +7,9 @@ import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.ImageReader
 import android.media.MediaCodec
@@ -17,11 +19,14 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import androidx.annotation.RequiresApi
 import com.example.model.AudioMixSettings
 import com.example.model.BroadcastDiagnostics
 import com.example.model.BroadcastState
+import com.example.model.CaptureAudioSource
 import com.example.model.ConnectionStage
 import com.example.model.LogLevel
 import com.example.model.MediaStage
@@ -31,9 +36,12 @@ import com.example.model.PublishStage
 import com.example.model.RecordedVideoItem
 import com.example.model.RecordingState
 import com.example.model.RtmpSettings
+import com.example.model.ScreenCaptureState
+import com.example.model.ScreenCaptureStatus
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
 import com.example.model.VideoSourceType
+import com.example.util.ScreenCaptureAnalyzer
 import com.example.util.StudioGraphicsMath
 import java.io.File
 import java.util.concurrent.ArrayBlockingQueue
@@ -43,6 +51,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -70,6 +79,12 @@ class LiveBroadcastEngine(
     private val _isScreenCaptureActive = MutableStateFlow(false)
     val isScreenCaptureActive: StateFlow<Boolean> = _isScreenCaptureActive.asStateFlow()
 
+    private val _screenCaptureState = MutableStateFlow(ScreenCaptureState())
+    val screenCaptureState: StateFlow<ScreenCaptureState> = _screenCaptureState.asStateFlow()
+
+    @Volatile
+    var onScreenCaptureStoppedBySystem: (() -> Unit)? = null
+
     val recorder = LocalRecorder(context)
     val recordingState: StateFlow<RecordingState> = recorder.recordingState
     val recordings: StateFlow<List<RecordedVideoItem>> = recorder.recordings
@@ -92,6 +107,9 @@ class LiveBroadcastEngine(
 
     @Volatile
     var currentMicMuted: Boolean = false
+
+    @Volatile
+    var currentCaptureAudioSource: CaptureAudioSource = CaptureAudioSource.APP_AND_MIC
 
     @Volatile
     private var lastVideoOutputFormat: MediaFormat? = null
@@ -154,11 +172,18 @@ class LiveBroadcastEngine(
     private var videoEncoder: MediaCodec? = null
     private var audioEncoder: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
+    private var playbackAudioRecord: AudioRecord? = null
+    private val stoppingProjectionByApp = AtomicBoolean(false)
 
     private val framesSent = AtomicLong(0)
     private val droppedFrames = AtomicLong(0)
     private val screenFramesCaptured = AtomicLong(0)
     private val screenCaptureErrors = AtomicLong(0)
+    private val consecutiveBlackFrames = AtomicInteger(0)
+    @Volatile
+    private var protectedWarningLogged: Boolean = false
+    @Volatile
+    private var audioCaptureStatusLabel: String = "Mic / BGM ready"
     private val cameraFramesCaptured = AtomicLong(0)
     private val framesQueuedToEncoder = AtomicLong(0)
     private val encodedFrames = AtomicLong(0)
@@ -228,17 +253,51 @@ class LiveBroadcastEngine(
         if (!isLocalOrHls) externalPcmQueue.clear()
     }
 
-    fun startScreenCapture(resultCode: Int, data: Intent, outputFormat: OutputFormat) {
+    fun setScreenCaptureRequestingConsent() {
+        _screenCaptureState.value = _screenCaptureState.value.copy(
+            status = ScreenCaptureStatus.REQUESTING_CONSENT,
+            audioCaptureMode = currentCaptureAudioSource,
+            lastError = "",
+        )
+    }
+
+    fun reportScreenCaptureConsentDenied() {
+        _screenCaptureState.value = _screenCaptureState.value.copy(
+            status = ScreenCaptureStatus.DENIED,
+            audioCaptureMode = currentCaptureAudioSource,
+            lastError = "System Screen Capture consent dialog was canceled or denied.",
+        )
+        onLog(LogLevel.WARN, "Screen capture consent denied by user.")
+    }
+
+    fun reportScreenCaptureError(message: String) {
+        _screenCaptureState.value = _screenCaptureState.value.copy(
+            status = ScreenCaptureStatus.ERROR,
+            audioCaptureMode = currentCaptureAudioSource,
+            lastError = message,
+        )
+        onLog(LogLevel.ERROR, "Screen capture error: $message")
+    }
+
+    fun startScreenCapture(resultCode: Int, data: Intent, outputFormat: OutputFormat): Boolean {
         stopScreenCapture()
+        _screenCaptureState.value = ScreenCaptureState(
+            status = ScreenCaptureStatus.STARTING,
+            width = outputFormat.width,
+            height = outputFormat.height,
+            audioCaptureMode = currentCaptureAudioSource,
+            audioStatusText = "Preparing capture…",
+        )
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = try {
             mgr.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            onLog(LogLevel.ERROR, "MediaProjection denied or unavailable: ${e.message}")
-            return
+            val msg = e.message ?: e::class.simpleName ?: "MediaProjection denied"
+            reportScreenCaptureError("MediaProjection denied or unavailable: $msg")
+            return false
         } ?: run {
-            onLog(LogLevel.ERROR, "MediaProjection returned null token.")
-            return
+            reportScreenCaptureError("MediaProjection returned null token — please re-approve consent.")
+            return false
         }
 
         mediaProjection = projection
@@ -249,8 +308,12 @@ class LiveBroadcastEngine(
         projection.registerCallback(
             object : MediaProjection.Callback() {
                 override fun onStop() {
-                    onLog(LogLevel.WARN, "Screen capture session stopped by system or user.")
-                    stopScreenCapture()
+                    val byApp = stoppingProjectionByApp.get()
+                    if (!byApp) {
+                        onLog(LogLevel.WARN, "Screen capture session stopped by system or user.")
+                        stopScreenCapture(stoppedBySystem = true)
+                        onScreenCaptureStoppedBySystem?.invoke()
+                    }
                 }
             },
             projectionHandler,
@@ -265,6 +328,8 @@ class LiveBroadcastEngine(
         imageReader = reader
         screenFramesCaptured.set(0)
         screenCaptureErrors.set(0)
+        consecutiveBlackFrames.set(0)
+        protectedWarningLogged = false
         lastCaptureErrorLogged = false
         reader.setOnImageAvailableListener({ r ->
             val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
@@ -312,11 +377,53 @@ class LiveBroadcastEngine(
                 }
                 _screenPreviewBitmap.value = frameBitmap
                 val count = screenFramesCaptured.incrementAndGet()
+
+                // Lightweight sampled DRM / FLAG_SECURE / blank-surface check (every 4th frame)
+                if (count == 1L || count % 4L == 0L) {
+                    val isBlack = ScreenCaptureAnalyzer.isMostlyBlackFrame(frameBitmap)
+                    val blackStreak = if (isBlack) {
+                        consecutiveBlackFrames.incrementAndGet()
+                    } else {
+                        consecutiveBlackFrames.set(0)
+                        0
+                    }
+                    val isProtected = ScreenCaptureAnalyzer.shouldFlagProtectedOrBlank(blackStreak)
+                    val nextStatus = if (isProtected) ScreenCaptureStatus.PROTECTED_OR_BLANK else ScreenCaptureStatus.CAPTURING
+                    if (isProtected && !protectedWarningLogged) {
+                        protectedWarningLogged = true
+                        onLog(
+                            LogLevel.WARN,
+                            "DRM / FLAG_SECURE protected surface or blank screen detected (${blackStreak} sampled black frames). Android blocks capture of protected video.",
+                        )
+                    } else if (!isBlack && protectedWarningLogged) {
+                        protectedWarningLogged = false
+                        onLog(LogLevel.OK, "Screen capture video pixels recovered from blank/protected state.")
+                    }
+                    _screenCaptureState.value = _screenCaptureState.value.copy(
+                        status = nextStatus,
+                        framesCaptured = count,
+                        captureErrors = screenCaptureErrors.get(),
+                        consecutiveBlackFrames = blackStreak,
+                        width = imgW,
+                        height = imgH,
+                        audioCaptureMode = currentCaptureAudioSource,
+                        audioStatusText = audioCaptureStatusLabel,
+                        lastError = if (isProtected) {
+                            "Surface appears DRM-protected (FLAG_SECURE) or blank. Use permitted unprotected content."
+                        } else {
+                            ""
+                        },
+                    )
+                }
                 if (count == 1L) {
                     onLog(LogLevel.OK, "First real MediaProjection frame captured (${imgW}×${imgH}, rowStride=$rowStride, pxStride=$pixelStride).")
                 }
             } catch (e: Exception) {
                 val errCount = screenCaptureErrors.incrementAndGet()
+                _screenCaptureState.value = _screenCaptureState.value.copy(
+                    captureErrors = errCount,
+                    lastError = e.message ?: e::class.simpleName ?: "Frame read error",
+                )
                 if (!lastCaptureErrorLogged) {
                     lastCaptureErrorLogged = true
                     onLog(LogLevel.ERROR, "Screen capture frame error (#$errCount): ${e.message ?: e::class.simpleName}")
@@ -326,33 +433,60 @@ class LiveBroadcastEngine(
             }
         }, projectionHandler)
 
-        virtualDisplay = projection.createVirtualDisplay(
-            "LiveStudioProCapture",
-            captureW,
-            captureH,
-            dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            reader.surface,
-            null,
-            projectionHandler,
-        )
-
-        _isScreenCaptureActive.value = true
-        onLog(LogLevel.OK, "Screen capture session started (${captureW}×${captureH}); waiting for first frame…")
+        return try {
+            virtualDisplay = projection.createVirtualDisplay(
+                "LiveStudioProCapture",
+                captureW,
+                captureH,
+                dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                projectionHandler,
+            )
+            _isScreenCaptureActive.value = true
+            _screenCaptureState.value = ScreenCaptureState(
+                status = ScreenCaptureStatus.WAITING_FIRST_FRAME,
+                width = captureW,
+                height = captureH,
+                audioCaptureMode = currentCaptureAudioSource,
+                audioStatusText = audioCaptureStatusLabel,
+            )
+            onLog(LogLevel.OK, "Screen capture session started (${captureW}×${captureH}); waiting for first frame…")
+            true
+        } catch (e: Exception) {
+            stopScreenCapture()
+            reportScreenCaptureError("VirtualDisplay creation failed: ${e.message ?: e::class.simpleName}")
+            false
+        }
     }
 
-    fun stopScreenCapture() {
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { imageReader?.close() }
-        imageReader = null
-        runCatching { mediaProjection?.stop() }
-        mediaProjection = null
-        runCatching { projectionThread?.quitSafely() }
-        projectionThread = null
-        projectionHandler = null
-        _screenPreviewBitmap.value = null
-        _isScreenCaptureActive.value = false
+    fun stopScreenCapture(stoppedBySystem: Boolean = false) {
+        stoppingProjectionByApp.set(true)
+        try {
+            runCatching { virtualDisplay?.release() }
+            virtualDisplay = null
+            runCatching { imageReader?.close() }
+            imageReader = null
+            runCatching { mediaProjection?.stop() }
+            mediaProjection = null
+            runCatching { projectionThread?.quitSafely() }
+            projectionThread = null
+            projectionHandler = null
+            _screenPreviewBitmap.value = null
+            _isScreenCaptureActive.value = false
+            consecutiveBlackFrames.set(0)
+            protectedWarningLogged = false
+            _screenCaptureState.value = ScreenCaptureState(
+                status = if (stoppedBySystem) ScreenCaptureStatus.STOPPED_BY_SYSTEM else ScreenCaptureStatus.IDLE,
+                framesCaptured = screenFramesCaptured.get(),
+                captureErrors = screenCaptureErrors.get(),
+                audioCaptureMode = currentCaptureAudioSource,
+                lastError = if (stoppedBySystem) "Screen capture ended by Android system or notification action." else "",
+            )
+        } finally {
+            stoppingProjectionByApp.set(false)
+        }
     }
 
     fun startBroadcast(
@@ -367,6 +501,15 @@ class LiveBroadcastEngine(
                 details = "Enter a valid rtmp:// or rtmps:// server URL and your Facebook Stream Key in the Stream tab before going live.",
             )
             onLog(LogLevel.ERROR, "Broadcast blocked: RTMP Server URL or Stream Key missing.")
+            return
+        }
+        // Never silently broadcast a blank Standby canvas when user left Facebook Embed in Preview-Only mode
+        if (activeSourceModeId == VideoSourceType.FACEBOOK_EMBED.id && !_isScreenCaptureActive.value) {
+            _broadcastState.value = BroadcastState.Error(
+                summary = "Facebook Embed is Preview-Only",
+                details = "WebView Facebook embeds cannot be encoded directly into RTMP. Switch to Live Input (Screen Capture) and approve consent, or choose Camera, MP4, or HLS.",
+            )
+            onLog(LogLevel.WARN, "Broadcast blocked honestly: Facebook Embed is Preview-Only without active Screen Capture.")
             return
         }
 
@@ -705,6 +848,9 @@ class LiveBroadcastEngine(
         activeSourceMode = activeSourceModeId,
         playbackEndMode = playbackEndModeLabel,
         keyframeIntervalSec = activeKeyframeIntervalSec,
+        screenCaptureStatus = _screenCaptureState.value.status.id,
+        screenBlackFrames = consecutiveBlackFrames.get(),
+        audioCaptureStatus = audioCaptureStatusLabel,
     )
 
     private fun executeSingleBroadcastSession(
@@ -1238,6 +1384,38 @@ class LiveBroadcastEngine(
         )
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    @SuppressLint("MissingPermission")
+    private fun createPlaybackCaptureRecord(
+        projection: MediaProjection,
+        sampleRate: Int,
+        channelConfig: Int,
+        encoding: Int,
+        bufferSizeBytes: Int,
+    ): AudioRecord? = runCatching {
+        val config = AudioPlaybackCaptureConfiguration.Builder(projection)
+            .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+            .addMatchingUsage(AudioAttributes.USAGE_GAME)
+            .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+            .build()
+        val audioFormat = AudioFormat.Builder()
+            .setEncoding(encoding)
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelConfig)
+            .build()
+        val rec = AudioRecord.Builder()
+            .setAudioFormat(audioFormat)
+            .setBufferSizeInBytes(bufferSizeBytes)
+            .setAudioPlaybackCaptureConfig(config)
+            .build()
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            null
+        } else {
+            rec
+        }
+    }.getOrNull()
+
     @SuppressLint("MissingPermission")
     private fun startAudioPipeline(
         audioBitrateKbps: Int,
@@ -1252,16 +1430,43 @@ class LiveBroadcastEngine(
             val bytesPerSampleFrame = channels * 2 // 16-bit stereo = 4 bytes/sample
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
             if (minBuf <= 0) return false
+            val bufBytes = maxOf(minBuf * 2, 8192)
 
-            val audioRec = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                channelConfig,
-                encoding,
-                maxOf(minBuf * 2, 8192),
-            )
-            if (audioRec.state != AudioRecord.STATE_INITIALIZED) {
-                audioRec.release()
+            val captureMode = currentCaptureAudioSource
+            val projection = mediaProjection
+            val wantPlaybackCapture = _isScreenCaptureActive.value &&
+                projection != null &&
+                captureMode != CaptureAudioSource.MIC_ONLY
+            val wantMic = !_isScreenCaptureActive.value || captureMode != CaptureAudioSource.APP_ONLY
+
+            val playbackRec: AudioRecord? = if (wantPlaybackCapture && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                createPlaybackCaptureRecord(projection!!, sampleRate, channelConfig, encoding, bufBytes)
+            } else {
+                null
+            }
+            val micRec: AudioRecord? = if (wantMic) {
+                val r = AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    channelConfig,
+                    encoding,
+                    bufBytes,
+                )
+                if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null }
+            } else {
+                null
+            }
+
+            if (playbackRec == null && micRec == null) {
+                audioCaptureStatusLabel = if (wantPlaybackCapture && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    "App audio requires Android 10+"
+                } else {
+                    "Audio capture unavailable"
+                }
+                _screenCaptureState.value = _screenCaptureState.value.copy(
+                    internalAudioActive = false,
+                    audioStatusText = audioCaptureStatusLabel,
+                )
                 return false
             }
 
@@ -1277,34 +1482,117 @@ class LiveBroadcastEngine(
             val aEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
             aEncoder.configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             aEncoder.start()
-            audioRec.startRecording()
+            playbackRec?.let { runCatching { it.startRecording() } }
+            micRec?.let { runCatching { it.startRecording() } }
 
-            audioRecord = audioRec
+            audioRecord = micRec
+            playbackAudioRecord = playbackRec
             audioEncoder = aEncoder
 
+            audioCaptureStatusLabel = when {
+                playbackRec != null && micRec != null -> "App Audio + Mic Active (Android 10+)"
+                playbackRec != null -> "App Audio Only Active (Android 10+)"
+                wantPlaybackCapture && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> "Mic Only (App audio requires Android 10+)"
+                wantPlaybackCapture -> "Mic Only (App playback capture unavailable)"
+                else -> "Mic + BGM Active"
+            }
+            _screenCaptureState.value = _screenCaptureState.value.copy(
+                internalAudioActive = playbackRec != null,
+                audioStatusText = audioCaptureStatusLabel,
+            )
+
             audioThread = Thread({
-                val pcmBuf = ByteArray(4096)
+                val micBuf = ByteArray(4096)
+                val appBuf = ByteArray(4096)
+                val tempMix = ByteArray(4096)
                 val mixedBuf = ByteArray(4096)
                 val info = MediaCodec.BufferInfo()
                 var headerSent = false
                 var totalSampleFrames = 0L
+                var silentAppBuffers = 0
+                var flaggedSilentApp = false
                 val startOffsetUs = ((System.nanoTime() - mediaOriginNano) / 1000L).coerceAtLeast(0L)
                 try {
                     while (isAudioPipelineActive(recordOnly)) {
-                        val read = audioRec.read(pcmBuf, 0, pcmBuf.size)
+                        val appRead = playbackRec?.read(appBuf, 0, appBuf.size) ?: 0
+                        val micRead = micRec?.read(micBuf, 0, micBuf.size) ?: 0
+                        val read = maxOf(appRead, micRead)
                         if (read <= 0) continue
+
+                        if (playbackRec != null && appRead > 0) {
+                            if (ScreenCaptureAnalyzer.isPcmBufferSilent(appBuf, appRead)) {
+                                silentAppBuffers++
+                                if (silentAppBuffers == 40 && !flaggedSilentApp) {
+                                    flaggedSilentApp = true
+                                    audioCaptureStatusLabel = if (micRec != null) {
+                                        "App audio silent/blocked — Mic active"
+                                    } else {
+                                        "App audio silent/blocked (ALLOW_CAPTURE_BY_NONE)"
+                                    }
+                                    _screenCaptureState.value = _screenCaptureState.value.copy(
+                                        audioStatusText = audioCaptureStatusLabel,
+                                    )
+                                    onLog(LogLevel.WARN, audioCaptureStatusLabel)
+                                }
+                            } else {
+                                silentAppBuffers = 0
+                                if (flaggedSilentApp) {
+                                    flaggedSilentApp = false
+                                    audioCaptureStatusLabel = if (micRec != null) "App Audio + Mic Active" else "App Audio Active"
+                                    _screenCaptureState.value = _screenCaptureState.value.copy(
+                                        audioStatusText = audioCaptureStatusLabel,
+                                    )
+                                }
+                            }
+                        }
+
                         val mix = currentAudioMix
                         val bgmChunk = bgmPcmQueue.poll()
                         val muted = currentMicMuted || mix.masterMuted
-                        StudioGraphicsMath.mixPcm16(
-                            primary = pcmBuf,
-                            primaryLength = read,
-                            primaryGain = mix.micVolume,
-                            secondary = bgmChunk,
-                            secondaryGain = mix.bgmVolume,
-                            masterMuted = muted,
-                            outBuffer = mixedBuf,
-                        )
+                        when {
+                            appRead > 0 && micRead > 0 -> {
+                                StudioGraphicsMath.mixPcm16(
+                                    primary = micBuf,
+                                    primaryLength = read,
+                                    primaryGain = mix.micVolume,
+                                    secondary = appBuf,
+                                    secondaryGain = mix.mediaVolume,
+                                    masterMuted = muted,
+                                    outBuffer = tempMix,
+                                )
+                                StudioGraphicsMath.mixPcm16(
+                                    primary = tempMix,
+                                    primaryLength = read,
+                                    primaryGain = 1f,
+                                    secondary = bgmChunk,
+                                    secondaryGain = mix.bgmVolume,
+                                    masterMuted = muted,
+                                    outBuffer = mixedBuf,
+                                )
+                            }
+                            appRead > 0 -> {
+                                StudioGraphicsMath.mixPcm16(
+                                    primary = appBuf,
+                                    primaryLength = appRead,
+                                    primaryGain = mix.mediaVolume,
+                                    secondary = bgmChunk,
+                                    secondaryGain = mix.bgmVolume,
+                                    masterMuted = muted,
+                                    outBuffer = mixedBuf,
+                                )
+                            }
+                            else -> {
+                                StudioGraphicsMath.mixPcm16(
+                                    primary = micBuf,
+                                    primaryLength = micRead,
+                                    primaryGain = mix.micVolume,
+                                    secondary = bgmChunk,
+                                    secondaryGain = mix.bgmVolume,
+                                    masterMuted = muted,
+                                    outBuffer = mixedBuf,
+                                )
+                            }
+                        }
                         // Exact sample-counted PTS avoids audio drift & jitter
                         val ptsUs = startOffsetUs + (totalSampleFrames * 1_000_000L) / sampleRate
                         totalSampleFrames += (read / bytesPerSampleFrame).toLong()
@@ -1372,9 +1660,10 @@ class LiveBroadcastEngine(
                 isDaemon = true
                 start()
             }
-            onLog(LogLevel.OK, "AAC-LC stereo microphone + BGM mixer encoder active (${audioBitrateKbps}kbps).")
+            onLog(LogLevel.OK, "AAC-LC encoder active (${audioBitrateKbps}kbps • $audioCaptureStatusLabel).")
             true
         } catch (e: Exception) {
+            audioCaptureStatusLabel = "Audio unavailable: ${e.message ?: "error"}"
             onLog(LogLevel.WARN, "Audio capture unavailable (${e.message}) — continuing video only.")
             false
         }
@@ -1528,6 +1817,9 @@ class LiveBroadcastEngine(
     }
 
     private fun cleanupEncoders() {
+        runCatching { playbackAudioRecord?.stop() }
+        runCatching { playbackAudioRecord?.release() }
+        playbackAudioRecord = null
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null

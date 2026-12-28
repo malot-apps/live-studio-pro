@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 val broadcastState by studioViewModel.broadcastState.collectAsStateWithLifecycle()
                 val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
                 val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()
+                val screenCaptureState by studioViewModel.screenCaptureState.collectAsStateWithLifecycle()
                 val videoPlaybackState by studioViewModel.videoPlaybackState.collectAsStateWithLifecycle()
                 val networkHealth by studioViewModel.networkHealth.collectAsStateWithLifecycle()
                 val recordingState by studioViewModel.recordingState.collectAsStateWithLifecycle()
@@ -84,6 +85,8 @@ class MainActivity : ComponentActivity() {
                     val data = result.data
                     if (result.resultCode == Activity.RESULT_OK && data != null) {
                         studioViewModel.onScreenCaptureResult(result.resultCode, data)
+                    } else {
+                        studioViewModel.onScreenCapturePermissionDenied()
                     }
                 }
 
@@ -92,13 +95,16 @@ class MainActivity : ComponentActivity() {
                 val permissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestMultiplePermissions(),
                 ) { results ->
+                    val micOk = results[Manifest.permission.RECORD_AUDIO] ?: hasPermission(Manifest.permission.RECORD_AUDIO)
                     studioViewModel.updatePermissionStates(
                         cameraGranted = results[Manifest.permission.CAMERA] ?: hasPermission(Manifest.permission.CAMERA),
-                        micGranted = results[Manifest.permission.RECORD_AUDIO] ?: hasPermission(Manifest.permission.RECORD_AUDIO),
+                        micGranted = micOk,
                     )
                     if (pendingScreenCaptureAfterPerms) {
                         pendingScreenCaptureAfterPerms = false
+                        if (!micOk) studioViewModel.onCaptureMicPermissionDenied()
                         val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        studioViewModel.onScreenCaptureConsentLaunching()
                         screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
                     }
                 }
@@ -187,6 +193,7 @@ class MainActivity : ComponentActivity() {
                         permissionLauncher.launch(perms.toTypedArray())
                     } else {
                         val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        studioViewModel.onScreenCaptureConsentLaunching()
                         screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
                     }
                 }
@@ -196,9 +203,11 @@ class MainActivity : ComponentActivity() {
                     broadcastState = broadcastState,
                     screenPreviewBitmap = screenPreviewBitmap,
                     isScreenCaptureActive = isScreenCaptureActive,
+                    screenCaptureState = screenCaptureState,
                     videoPlaybackState = videoPlaybackState,
                     viewModel = studioViewModel,
                     onRequestScreenCapture = { requestCapturePermissionsThenScreen() },
+                    onOpenExternalUrl = { url -> openExternalFacebookUrl(url) },
                     onRequestCameraPermission = {
                         val perms = buildList {
                             add(Manifest.permission.CAMERA)
@@ -249,6 +258,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
             startActivity(Intent.createChooser(intent, if (share) "Share Recording" else "Play Recording"))
+        }
+    }
+
+    private fun openExternalFacebookUrl(url: String) {
+        if (!com.example.util.ScreenCaptureAnalyzer.isFacebookUrlOpenableExternally(url)) return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }.onFailure { err ->
+            studioViewModel.broadcastEngine.reportScreenCaptureError("Could not open external app/browser: ${err.message}")
         }
     }
 

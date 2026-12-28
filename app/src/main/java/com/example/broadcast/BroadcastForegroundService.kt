@@ -67,14 +67,20 @@ class BroadcastForegroundService : Service() {
                     }
                     try {
                         startForeground(NOTIFICATION_ID, notif, type)
-                    } catch (_: SecurityException) {
+                    } catch (e: SecurityException) {
                         // Last-resort safe fallback for Android 14+ when system revokes a sensor/projection flag
                         val fallbackType = if (includeProjection) {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                         } else {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                         }
-                        runCatching { startForeground(NOTIFICATION_ID, notif, fallbackType) }
+                        val fallbackResult = runCatching { startForeground(NOTIFICATION_ID, notif, fallbackType) }
+                        if (fallbackResult.isFailure) {
+                            val errMsg = fallbackResult.exceptionOrNull()?.message ?: e.message ?: "Foreground service denied by OS"
+                            onServiceFailed?.invoke(errMsg)
+                            stopSelf()
+                            return START_NOT_STICKY
+                        }
                     }
                 } else {
                     startForeground(NOTIFICATION_ID, notif)
@@ -168,6 +174,9 @@ class BroadcastForegroundService : Service() {
 
         @Volatile
         var onServiceReady: (() -> Unit)? = null
+
+        @Volatile
+        var onServiceFailed: ((String) -> Unit)? = null
 
         fun start(
             context: Context,

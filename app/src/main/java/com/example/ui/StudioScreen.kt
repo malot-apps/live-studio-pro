@@ -86,6 +86,7 @@ import com.example.model.LayerType
 import com.example.model.NetworkHealth
 import com.example.model.RecordedVideoItem
 import com.example.model.RecordingState
+import com.example.model.ScreenCaptureState
 import com.example.model.StudioTab
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
@@ -127,6 +128,8 @@ fun StudioScreen(
     onPickBgmAudio: () -> Unit = {},
     onPlayRecording: (String) -> Unit = {},
     onShareRecording: (String) -> Unit = {},
+    screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    onOpenExternalUrl: (String) -> Unit = {},
 ) {
     // Back exits fullscreen preview before leaving app
     BackHandler(enabled = uiState.isFullscreenPreview) {
@@ -138,6 +141,7 @@ fun StudioScreen(
             uiState = uiState,
             broadcastState = broadcastState,
             screenPreviewBitmap = screenPreviewBitmap,
+            screenCaptureState = screenCaptureState,
             networkHealth = networkHealth,
             recordingState = recordingState,
             viewModel = viewModel,
@@ -198,6 +202,7 @@ fun StudioScreen(
                         pipLayout = uiState.pipLayout,
                         pipScale = uiState.pipScale,
                         broadcastState = broadcastState,
+                        screenCaptureState = screenCaptureState,
                         modifier = Modifier.weight(1f),
                     )
                     HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
@@ -244,6 +249,8 @@ fun StudioScreen(
                         onPickBgmAudio = onPickBgmAudio,
                         onPlayRecording = onPlayRecording,
                         onShareRecording = onShareRecording,
+                        screenCaptureState = screenCaptureState,
+                        onOpenExternalUrl = onOpenExternalUrl,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -297,6 +304,7 @@ fun StudioScreen(
                         pipLayout = uiState.pipLayout,
                         pipScale = uiState.pipScale,
                         broadcastState = broadcastState,
+                        screenCaptureState = screenCaptureState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.42f),
@@ -347,6 +355,8 @@ fun StudioScreen(
                             onPickBgmAudio = onPickBgmAudio,
                             onPlayRecording = onPlayRecording,
                             onShareRecording = onShareRecording,
+                            screenCaptureState = screenCaptureState,
+                            onOpenExternalUrl = onOpenExternalUrl,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -361,6 +371,7 @@ private fun FullscreenPreviewLayout(
     uiState: StudioUiState,
     broadcastState: BroadcastState,
     screenPreviewBitmap: Bitmap?,
+    screenCaptureState: ScreenCaptureState,
     networkHealth: NetworkHealth,
     recordingState: RecordingState,
     viewModel: StudioViewModel,
@@ -402,6 +413,7 @@ private fun FullscreenPreviewLayout(
             pipLayout = uiState.pipLayout,
             pipScale = uiState.pipScale,
             broadcastState = broadcastState,
+            screenCaptureState = screenCaptureState,
             modifier = Modifier.weight(1f),
         )
         StudioActionDock(
@@ -789,6 +801,8 @@ private fun ActivePanelContent(
     onPickBgmAudio: () -> Unit,
     onPlayRecording: (String) -> Unit,
     onShareRecording: (String) -> Unit,
+    screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    onOpenExternalUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     when (uiState.activeTab) {
@@ -855,6 +869,12 @@ private fun ActivePanelContent(
             onRenamePlaylistVideo = viewModel::renamePlaylistItem,
             onReorderPlaylistVideo = viewModel::reorderPlaylistItem,
             onRevalidatePlaylist = { viewModel.revalidatePlaylist(silent = false) },
+            facebookCaptureMode = uiState.facebookCaptureMode,
+            captureAudioSource = uiState.captureAudioSource,
+            screenCaptureState = screenCaptureState,
+            onSetFacebookCaptureMode = viewModel::setFacebookCaptureMode,
+            onSetCaptureAudioSource = viewModel::setCaptureAudioSource,
+            onOpenExternalUrl = onOpenExternalUrl,
             modifier = modifier,
         )
 
@@ -911,6 +931,7 @@ private fun ActivePanelContent(
             onDeleteRecording = viewModel::deleteRecording,
             onScheduleStream = viewModel::scheduleStream,
             onCancelSchedule = viewModel::cancelSchedule,
+            screenCaptureState = screenCaptureState,
             modifier = modifier,
         )
     }

@@ -30,10 +30,12 @@ import androidx.compose.material.icons.rounded.LayersClear
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.StopScreenShare
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,10 +56,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.model.CaptureAudioSource
+import com.example.model.FacebookCaptureMode
 import com.example.model.FacebookEmbedAnalysis
 import com.example.model.FacebookInputType
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
+import com.example.model.ScreenCaptureState
+import com.example.model.ScreenCaptureStatus
 import com.example.model.SourceTransform
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
@@ -113,6 +119,12 @@ fun SourcesPanel(
     onRenamePlaylistVideo: (String, String) -> Unit = { _, _ -> },
     onReorderPlaylistVideo: (Int, Int) -> Unit = { _, _ -> },
     onRevalidatePlaylist: () -> Unit = {},
+    facebookCaptureMode: FacebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
+    captureAudioSource: CaptureAudioSource = CaptureAudioSource.APP_AND_MIC,
+    screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    onSetFacebookCaptureMode: (FacebookCaptureMode) -> Unit = {},
+    onSetCaptureAudioSource: (CaptureAudioSource) -> Unit = {},
+    onOpenExternalUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -373,8 +385,17 @@ fun SourcesPanel(
             FacebookEmbedInputCard(
                 rawInput = facebookInput,
                 analysis = facebookAnalysis,
+                captureMode = facebookCaptureMode,
+                audioSource = captureAudioSource,
+                screenCaptureState = screenCaptureState,
+                isScreenCaptureActive = isScreenCaptureActive,
                 onInputChange = onFacebookInputChange,
+                onSetCaptureMode = onSetFacebookCaptureMode,
+                onSetAudioSource = onSetCaptureAudioSource,
                 onLoadToStage = onLoadFacebookEmbed,
+                onOpenExternalUrl = onOpenExternalUrl,
+                onRequestScreenCapture = onRequestScreenCapture,
+                onStopScreenCapture = onStopScreenCapture,
             )
         }
     }
@@ -425,8 +446,17 @@ private fun SourceChipCard(
 private fun FacebookEmbedInputCard(
     rawInput: String,
     analysis: FacebookEmbedAnalysis,
+    captureMode: FacebookCaptureMode,
+    audioSource: CaptureAudioSource,
+    screenCaptureState: ScreenCaptureState,
+    isScreenCaptureActive: Boolean,
     onInputChange: (String) -> Unit,
+    onSetCaptureMode: (FacebookCaptureMode) -> Unit,
+    onSetAudioSource: (CaptureAudioSource) -> Unit,
     onLoadToStage: () -> Unit,
+    onOpenExternalUrl: (String) -> Unit,
+    onRequestScreenCapture: () -> Unit,
+    onStopScreenCapture: () -> Unit,
 ) {
     Surface(
         color = ConsoleSurfaceHigh,
@@ -438,20 +468,106 @@ private fun FacebookEmbedInputCard(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Link,
-                    contentDescription = null,
-                    tint = SignalCyan,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "FACEBOOK LIVE URL / EMBED CODE",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = SignalCyan,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Link,
+                        contentDescription = null,
+                        tint = SignalCyan,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "FACEBOOK EMBED → LIVE",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SignalCyan,
+                    )
+                }
+                if (analysis.urlCategory.isNotBlank()) {
+                    Surface(
+                        color = if (analysis.likelyLoginRestricted) SignalAmberDim else SignalCyanDim,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            (if (analysis.likelyLoginRestricted) SignalAmber else SignalCyan).copy(alpha = 0.5f),
+                        ),
+                    ) {
+                        Text(
+                            text = analysis.urlCategory,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (analysis.likelyLoginRestricted) SignalAmber else SignalCyan,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+
+            // Explicit Mode Separation: Preview Only vs Live Input (Screen Capture)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ObsidianBg, RoundedCornerShape(8.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                FacebookCaptureMode.entries.forEach { mode ->
+                    val selected = captureMode == mode
+                    val isLiveMode = mode == FacebookCaptureMode.LIVE_SCREEN_CAPTURE
+                    Surface(
+                        onClick = { onSetCaptureMode(mode) },
+                        shape = RoundedCornerShape(6.dp),
+                        color = when {
+                            selected && isLiveMode -> SignalEmeraldDim
+                            selected -> SignalAmberDim
+                            else -> ObsidianBg
+                        },
+                        border = if (selected) {
+                            BorderStroke(1.dp, if (isLiveMode) SignalEmerald else SignalAmber)
+                        } else {
+                            null
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("fb_mode_${mode.id}"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isLiveMode) Icons.Rounded.ScreenShare else Icons.Rounded.Visibility,
+                                contentDescription = null,
+                                tint = when {
+                                    selected && isLiveMode -> SignalEmerald
+                                    selected -> SignalAmber
+                                    else -> StudioTextSecondary
+                                },
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isLiveMode) "Live Input" else "Preview Mode",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = when {
+                                    selected && isLiveMode -> SignalEmerald
+                                    selected -> SignalAmber
+                                    else -> StudioTextSecondary
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
 
             OutlinedTextField(
@@ -459,7 +575,7 @@ private fun FacebookEmbedInputCard(
                 onValueChange = onInputChange,
                 placeholder = {
                     Text(
-                        "https://www.facebook.com/.../videos/... or <iframe src=\"...\">",
+                        "https://www.facebook.com/.../videos/... , fb.watch / fb.gg or <iframe src=\"...\">",
                         style = MaterialTheme.typography.bodySmall,
                         color = StudioTextMuted,
                     )
@@ -480,12 +596,12 @@ private fun FacebookEmbedInputCard(
 
             AnimatedVisibility(visible = analysis.inputType != FacebookInputType.EMPTY) {
                 val badgeBg = when {
-                    analysis.canAttemptWebView -> SignalEmeraldDim
+                    analysis.canAttemptWebView && !analysis.likelyLoginRestricted -> SignalEmeraldDim
                     analysis.isValid -> SignalAmberDim
                     else -> ConsoleSurface
                 }
                 val badgeTint = when {
-                    analysis.canAttemptWebView -> SignalEmerald
+                    analysis.canAttemptWebView && !analysis.likelyLoginRestricted -> SignalEmerald
                     analysis.isValid -> SignalAmber
                     else -> TallyLive
                 }
@@ -505,7 +621,11 @@ private fun FacebookEmbedInputCard(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Icon(
-                                imageVector = if (analysis.canAttemptWebView) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                                imageVector = if (analysis.canAttemptWebView && !analysis.likelyLoginRestricted) {
+                                    Icons.Rounded.CheckCircle
+                                } else {
+                                    Icons.Rounded.WarningAmber
+                                },
                                 contentDescription = null,
                                 tint = badgeTint,
                                 modifier = Modifier.size(16.dp),
@@ -515,6 +635,14 @@ private fun FacebookEmbedInputCard(
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                                 color = badgeTint,
+                            )
+                        }
+                        if (analysis.likelyLoginRestricted) {
+                            Text(
+                                text = "Login-wall / privacy risk detected — sandboxed WebView cannot authenticate. Use Live Input instead.",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SignalAmber,
                             )
                         }
                         analysis.restrictions.forEach { note ->
@@ -528,22 +656,212 @@ private fun FacebookEmbedInputCard(
                 }
             }
 
-            Button(
-                onClick = onLoadToStage,
-                enabled = analysis.canAttemptWebView,
-                shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = SignalCyan,
-                    contentColor = ObsidianBg,
-                    disabledContainerColor = ConsoleSurfaceHighest,
-                    disabledContentColor = StudioTextMuted,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .testTag("load_facebook_embed_button"),
-            ) {
-                Text("Load Sandboxed Preview to Stage", style = MaterialTheme.typography.labelLarge)
+            if (captureMode == FacebookCaptureMode.PREVIEW_ONLY) {
+                Surface(
+                    color = SignalAmberDim,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, SignalAmber.copy(alpha = 0.45f)),
+                ) {
+                    Text(
+                        text = "Preview Only: WebView renders locally for framing checks and is NEVER sent to RTMP. Go Live will require switching to Live Input (Screen Capture).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SignalAmber,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                    )
+                }
+
+                Button(
+                    onClick = onLoadToStage,
+                    enabled = analysis.canAttemptWebView,
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SignalCyan,
+                        contentColor = ObsidianBg,
+                        disabledContainerColor = ConsoleSurfaceHighest,
+                        disabledContentColor = StudioTextMuted,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("load_facebook_embed_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Load Sandboxed Preview (Not Live)", style = MaterialTheme.typography.labelLarge)
+                }
+            } else {
+                // LIVE INPUT (MediaProjection) WORKFLOW
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "CAPTURE AUDIO SOURCE (ANDROID 10+ FOR APP AUDIO)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = StudioTextSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CaptureAudioSource.entries.forEach { src ->
+                            val selected = audioSource == src
+                            Surface(
+                                onClick = { onSetAudioSource(src) },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (selected) SignalCyanDim else ObsidianBg,
+                                border = BorderStroke(1.dp, if (selected) SignalCyan else ConsoleBorder),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("capture_audio_${src.id}"),
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = src.label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (selected) SignalCyan else StudioTextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    analysis.externalOpenUrl?.let { openUrl ->
+                        OutlinedButton(
+                            onClick = { onOpenExternalUrl(openUrl) },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, SignalCyan),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("open_facebook_external_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = null,
+                                tint = SignalCyan,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "1. Open in Facebook / Browser",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = SignalCyan,
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = if (isScreenCaptureActive) onStopScreenCapture else onRequestScreenCapture,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isScreenCaptureActive) TallyLive else SignalEmerald,
+                            contentColor = if (isScreenCaptureActive) StudioTextPrimary else ObsidianBg,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("fb_live_capture_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (isScreenCaptureActive) Icons.Rounded.StopScreenShare else Icons.Rounded.ScreenShare,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isScreenCaptureActive) {
+                                "Stop Live Screen Capture"
+                            } else {
+                                if (analysis.externalOpenUrl != null) {
+                                    "2. Start Live Screen Capture"
+                                } else {
+                                    "Start Live Screen Capture"
+                                }
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    // Live Screen Capture Diagnostics Card
+                    val capAccent = when (screenCaptureState.status) {
+                        ScreenCaptureStatus.CAPTURING -> SignalEmerald
+                        ScreenCaptureStatus.PROTECTED_OR_BLANK,
+                        ScreenCaptureStatus.DENIED,
+                        ScreenCaptureStatus.ERROR,
+                        -> TallyLive
+                        ScreenCaptureStatus.STARTING,
+                        ScreenCaptureStatus.REQUESTING_CONSENT,
+                        ScreenCaptureStatus.WAITING_FIRST_FRAME,
+                        ScreenCaptureStatus.STOPPED_BY_SYSTEM,
+                        -> SignalAmber
+                        ScreenCaptureStatus.IDLE -> StudioTextSecondary
+                    }
+                    Surface(
+                        color = ObsidianBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, capAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("fb_capture_diagnostics_card"),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "CAPTURE: ${screenCaptureState.status.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = capAccent,
+                                )
+                                Text(
+                                    text = if (screenCaptureState.width > 0 && screenCaptureState.height > 0) {
+                                        "${screenCaptureState.framesCaptured}f • ${screenCaptureState.width}×${screenCaptureState.height}"
+                                    } else {
+                                        "${screenCaptureState.framesCaptured}f"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextSecondary,
+                                )
+                            }
+                            Text(
+                                text = "Audio: ${screenCaptureState.audioStatusText}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (screenCaptureState.internalAudioActive) SignalEmerald else StudioTextSecondary,
+                            )
+                            if (screenCaptureState.status == ScreenCaptureStatus.PROTECTED_OR_BLANK) {
+                                Text(
+                                    text = "DRM / FLAG_SECURE or blank surface detected (${screenCaptureState.consecutiveBlackFrames} black frames). Android blocks capture of protected video.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TallyLive,
+                                )
+                            }
+                            if (screenCaptureState.lastError.isNotBlank()) {
+                                Text(
+                                    text = "Error: ${screenCaptureState.lastError}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TallyLive,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

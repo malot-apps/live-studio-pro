@@ -469,6 +469,9 @@ data class BroadcastDiagnostics(
     val activeSourceMode: String = "",
     val playbackEndMode: String = "",
     val keyframeIntervalSec: Int = 2,
+    val screenCaptureStatus: String = "idle",
+    val screenBlackFrames: Int = 0,
+    val audioCaptureStatus: String = "",
 ) {
     /**
      * Explains concretely why Facebook Live Producer may show no video.
@@ -480,6 +483,14 @@ data class BroadcastDiagnostics(
             "Facebook rejected publish command. Verify Stream Key is active and not expired."
         mediaStage == MediaStage.STALLED ->
             "No video packets transmitted in >5s. Network stalled or source stopped producing frames."
+        activeSourceMode == "fb_embed" ->
+            "Facebook Embed is Preview-Only. Switch to Live Input (Screen Capture) and grant consent to transmit permitted video."
+        screenCaptureStatus == "protected" ->
+            "Protected/DRM surface or blank screen (FLAG_SECURE) detected ($screenBlackFrames black frames). Android blocks capture of protected video."
+        screenCaptureStatus == "denied" ->
+            "Screen capture consent was denied. Tap Start Live Screen Capture and approve system dialog."
+        screenCaptureStatus == "error" ->
+            "MediaProjection capture failed. Check foreground service permission and restart capture."
         activeSourceMode == "local_video" && decoderErrors > 0 && decoderFrames == 0L ->
             "Local MP4 decoder failed ($lastDecoderError). Try H.264/AAC MP4."
         activeSourceMode == "hls" && decoderErrors > 0 && decoderFrames == 0L ->
@@ -487,7 +498,7 @@ data class BroadcastDiagnostics(
         (activeSourceMode == "local_video" || activeSourceMode == "hls") && decoderFrames == 0L ->
             "Video/HLS decoder has delivered 0 frames yet — press Play or check source."
         activeSourceMode == "screen" && screenFramesCaptured == 0L ->
-            "0 MediaProjection frames captured. Confirm Screen Capture permission and move screen."
+            "0 MediaProjection frames captured. Confirm Screen Capture permission and display video."
         encodedFrames == 0L ->
             "H.264 encoder produced 0 output frames. Check codec compatibility & buffer errors."
         !avcSeqHeaderSent ->
@@ -597,14 +608,61 @@ enum class StudioTab(val label: String) {
 
 enum class FacebookInputType { EMPTY, LIVE_URL, IFRAME_EMBED, INVALID }
 
+enum class FacebookCaptureMode(val id: String, val label: String) {
+    PREVIEW_ONLY("preview", "Preview Only"),
+    LIVE_SCREEN_CAPTURE("live_capture", "Live Input"),
+}
+
+enum class CaptureAudioSource(val id: String, val label: String, val description: String) {
+    APP_AND_MIC("app_mic", "App + Mic", "Captures permitted internal audio (Android 10+) + microphone"),
+    APP_ONLY("app_only", "App Audio", "Captures permitted internal audio only (Android 10+)"),
+    MIC_ONLY("mic_only", "Mic Only", "Microphone input only (compatible with all Android versions)"),
+}
+
+enum class ScreenCaptureStatus(val id: String, val label: String) {
+    IDLE("idle", "Idle"),
+    REQUESTING_CONSENT("consent", "Awaiting Consent"),
+    STARTING("starting", "Starting Service"),
+    WAITING_FIRST_FRAME("waiting", "Waiting Frames"),
+    CAPTURING("capturing", "Capturing Live"),
+    PROTECTED_OR_BLANK("protected", "Protected / Blank"),
+    STOPPED_BY_SYSTEM("stopped", "Stopped by System"),
+    DENIED("denied", "Consent Denied"),
+    ERROR("error", "Capture Error"),
+}
+
+@Immutable
+data class ScreenCaptureState(
+    val status: ScreenCaptureStatus = ScreenCaptureStatus.IDLE,
+    val framesCaptured: Long = 0L,
+    val captureErrors: Long = 0L,
+    val consecutiveBlackFrames: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val audioCaptureMode: CaptureAudioSource = CaptureAudioSource.APP_AND_MIC,
+    val internalAudioActive: Boolean = false,
+    val audioStatusText: String = "Mic / BGM ready",
+    val lastError: String = "",
+) {
+    val isActive: Boolean
+        get() = status == ScreenCaptureStatus.STARTING ||
+            status == ScreenCaptureStatus.WAITING_FIRST_FRAME ||
+            status == ScreenCaptureStatus.CAPTURING ||
+            status == ScreenCaptureStatus.PROTECTED_OR_BLANK
+}
+
 @Immutable
 data class FacebookEmbedAnalysis(
     val rawInput: String = "",
     val inputType: FacebookInputType = FacebookInputType.EMPTY,
     val extractedUrl: String? = null,
     val pluginEmbedUrl: String? = null,
+    val externalOpenUrl: String? = null,
+    val urlCategory: String = "",
+    val likelyLoginRestricted: Boolean = false,
     val isValid: Boolean = false,
     val canAttemptWebView: Boolean = false,
     val summary: String = "",
     val restrictions: List<String> = emptyList(),
 )
+
