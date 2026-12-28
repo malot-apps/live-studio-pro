@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import com.example.model.ConnectionStage
 import com.example.model.PublishStage
+import com.example.model.VideoCodec
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
@@ -112,6 +113,14 @@ class RtmpClient(
     var isConnected: Boolean = false
         private set
 
+    @Volatile
+    var lastSendDurationMs: Long = 0L
+        private set
+
+    @Volatile
+    var avgSendLatencyMs: Long = 0L
+        private set
+
     val lastVideoTimestampMs: Int
         get() = lastVideoTsMs.get()
 
@@ -155,6 +164,7 @@ class RtmpClient(
         videoBitrateKbps: Int,
         audioBitrateKbps: Int,
         hasAudio: Boolean,
+        videoCodec: VideoCodec = VideoCodec.H264,
         onStageChanged: (ConnectionStage, PublishStage) -> Unit = { _, _ -> },
     ) {
         val parsed = parseUrl(serverUrl, streamKey)
@@ -187,24 +197,26 @@ class RtmpClient(
 
             onLog("Stage 3/5: Sending AMF0 connect ('${parsed.app}')…")
             val connectTx = nextTx()
+            val connectProps = linkedMapOf<String, Any?>(
+                "app" to parsed.app,
+                "type" to "nonprivate",
+                "flashVer" to "FMLE/3.0 (compatible; LiveStudioPro/2.4)",
+                "tcUrl" to parsed.tcUrl,
+                "fpad" to false,
+                "capabilities" to 15.0,
+                "audioCodecs" to 0x0400.toDouble(), // AAC
+                "videoCodecs" to if (videoCodec == VideoCodec.H265) 0.0 else 0x0080.toDouble(),
+                "videoFunction" to 1.0,
+                "objectEncoding" to 0.0, // AMF0
+            )
+            if (videoCodec == VideoCodec.H265) {
+                // Enhanced-RTMP v1/v2 capability negotiation for HEVC
+                connectProps["fourCcList"] = listOf("hvc1")
+            }
             val connectPayload = ByteArrayOutputStream().apply {
                 Amf0.writeString(this, "connect")
                 Amf0.writeNumber(this, connectTx)
-                Amf0.writeObject(
-                    this,
-                    mapOf(
-                        "app" to parsed.app,
-                        "type" to "nonprivate",
-                        "flashVer" to "FMLE/3.0 (compatible; LiveStudioPro/1.0)",
-                        "tcUrl" to parsed.tcUrl,
-                        "fpad" to false,
-                        "capabilities" to 15.0,
-                        "audioCodecs" to 0x0400.toDouble(), // AAC
-                        "videoCodecs" to 0x0080.toDouble(), // H.264
-                        "videoFunction" to 1.0,
-                        "objectEncoding" to 0.0, // AMF0
-                    ),
-                )
+                Amf0.writeObject(this, connectProps)
             }.toByteArray()
             writeMessage(csid = CSID_CMD, msgTypeId = MSG_AMF0_CMD, msgStreamId = 0, timestamp = 0, payload = connectPayload)
             val connectResp = awaitCommandResult(connectTx, "connect")
@@ -252,8 +264,8 @@ class RtmpClient(
                 "height" to height.toDouble(),
                 "videodatarate" to videoBitrateKbps.toDouble(),
                 "framerate" to fps.toDouble(),
-                "videocodecid" to 7.0, // AVC / H.264
-                "encoder" to "Live Studio Pro Android",
+                "videocodecid" to if (videoCodec == VideoCodec.H265) "hvc1" else 7.0,
+                "encoder" to "Live Studio Pro Android (${videoCodec.shortLabel})",
             )
             if (hasAudio) {
                 meta["audiodatarate"] = audioBitrateKbps.toDouble()
@@ -319,6 +331,8 @@ class RtmpClient(
         aacSeqHeaderSent = false
         lastServerStatus = ""
         lastRtmpError = ""
+        lastSendDurationMs = 0L
+        avgSendLatencyMs = 0L
         disconnectError = null
         connectionStage = ConnectionStage.DISCONNECTED
         publishStage = PublishStage.NOT_STARTED
@@ -552,6 +566,7 @@ class RtmpClient(
         payload: ByteArray,
     ) {
         val out = output ?: throw RtmpException("Socket output stream is closed")
+        val writeStartNs = System.nanoTime()
         synchronized(writeLock) {
             val useExtTs = timestamp >= 0xFFFFFF
             val ts24 = if (useExtTs) 0xFFFFFF else timestamp
@@ -593,6 +608,12 @@ class RtmpClient(
                 if (len == 0) break
             }
             out.flush()
+        }
+        val elapsedMs = ((System.nanoTime() - writeStartNs) / 1_000_000L).coerceAtLeast(0L)
+        if (msgTypeId == MSG_VIDEO || msgTypeId == MSG_AUDIO) {
+            lastSendDurationMs = elapsedMs
+            val prevAvg = avgSendLatencyMs
+            avgSendLatencyMs = if (prevAvg == 0L) elapsedMs else ((prevAvg * 4L) + elapsedMs) / 5L
         }
     }
 

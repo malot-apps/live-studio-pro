@@ -78,12 +78,25 @@ object Amf0 {
         out.write(TYPE_OBJECT_END)
     }
 
+    fun writeStrictArray(out: ByteArrayOutputStream, values: List<*>) {
+        out.write(TYPE_STRICT_ARRAY)
+        val count = values.size
+        out.write((count shr 24) and 0xFF)
+        out.write((count shr 16) and 0xFF)
+        out.write((count shr 8) and 0xFF)
+        out.write(count and 0xFF)
+        for (item in values) {
+            writeValue(out, item)
+        }
+    }
+
     private fun writeValue(out: ByteArrayOutputStream, value: Any?) {
         when (value) {
             null -> writeNull(out)
             is String -> writeString(out, value)
             is Boolean -> writeBoolean(out, value)
             is Number -> writeNumber(out, value.toDouble())
+            is List<*> -> writeStrictArray(out, value)
             is Map<*, *> -> {
                 @Suppress("UNCHECKED_CAST")
                 writeObject(out, value as Map<String, Any?>)

@@ -314,4 +314,159 @@ object FlvMuxerHelper {
         if (requireKeyframe && !sawIdr) return "Keyframe tag is missing an IDR slice (NAL type 5)"
         return null
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Enhanced-RTMP H.265 / HEVC ('hvc1') packetization & validation
+    // ---------------------------------------------------------------------------------------------
+
+    const val HEVC_NALU_VPS = 32
+    const val HEVC_NALU_SPS = 33
+    const val HEVC_NALU_PPS = 34
+    const val HEVC_NALU_AUD = 35
+    const val HEVC_NALU_IDR_W_RADL = 19
+    const val HEVC_NALU_IDR_N_LP = 20
+    const val HEVC_NALU_CRA = 21
+
+    data class HevcParameterSets(
+        val vps: ByteArray?,
+        val sps: ByteArray?,
+        val pps: ByteArray?,
+    )
+
+    fun extractHevcParameterSets(vararg buffers: ByteArray?): HevcParameterSets {
+        var vps: ByteArray? = null
+        var sps: ByteArray? = null
+        var pps: ByteArray? = null
+        for (buf in buffers) {
+            if (buf == null || buf.isEmpty()) continue
+            val nalus = splitAnnexBNalus(buf)
+            for (nalu in nalus) {
+                val type = (nalu[0].toInt() shr 1) and 0x3F
+                when (type) {
+                    HEVC_NALU_VPS -> if (vps == null) vps = nalu
+                    HEVC_NALU_SPS -> if (sps == null) sps = nalu
+                    HEVC_NALU_PPS -> if (pps == null) pps = nalu
+                }
+            }
+        }
+        return HevcParameterSets(vps, sps, pps)
+    }
+
+    fun isHevcKeyframeNalu(nalu: ByteArray): Boolean {
+        if (nalu.isEmpty()) return false
+        val type = (nalu[0].toInt() shr 1) and 0x3F
+        return type in 16..21 // BLA / IDR / CRA IRAP pictures
+    }
+
+    /**
+     * Builds an Enhanced-RTMP VideoPacket sequence start tag carrying ISO/IEC 14496-15
+     * HEVCDecoderConfigurationRecord with FourCC 'hvc1'.
+     */
+    fun buildHevcSequenceHeader(vps: ByteArray, sps: ByteArray, pps: ByteArray): ByteArray {
+        require(vps.isNotEmpty() && sps.size >= 4 && pps.isNotEmpty()) {
+            "Valid HEVC VPS, SPS, and PPS NALUs are required"
+        }
+        val out = ByteArrayOutputStream(64 + vps.size + sps.size + pps.size)
+        // IsExHeader=1 (0x80) | FrameType=1 Keyframe (0x10) | PacketType=0 SequenceStart (0x00)
+        out.write(0x90)
+        // FourCC 'hvc1'
+        out.write('h'.code); out.write('v'.code); out.write('c'.code); out.write('1'.code)
+
+        // Minimal compliant HEVCDecoderConfigurationRecord (23-byte header + 3 arrays)
+        out.write(0x01) // configurationVersion
+        out.write(0x01) // general_profile_space=0, tier=0, profile_idc=1 (Main)
+        out.write(0x60); out.write(0x00); out.write(0x00); out.write(0x00) // profile_compatibility_flags
+        out.write(0x90); out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x00) // constraint_indicator_flags
+        out.write(0x99) // general_level_idc (Level 5.1 default for up to 4K)
+        out.write(0xF0); out.write(0x00) // min_spatial_segmentation_idc
+        out.write(0xFC) // parallelismType
+        out.write(0xFD) // chromaFormat = 4:2:0
+        out.write(0xF8) // bitDepthLumaMinus8
+        out.write(0xF8) // bitDepthChromaMinus8
+        out.write(0x00); out.write(0x00) // avgFrameRate
+        out.write(0x0F) // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4 bytes)
+        out.write(0x03) // numOfArrays (VPS, SPS, PPS)
+
+        writeHevcArray(out, HEVC_NALU_VPS, vps)
+        writeHevcArray(out, HEVC_NALU_SPS, sps)
+        writeHevcArray(out, HEVC_NALU_PPS, pps)
+        return out.toByteArray()
+    }
+
+    private fun writeHevcArray(out: ByteArrayOutputStream, naluType: Int, nalu: ByteArray) {
+        out.write(0x80 or (naluType and 0x3F)) // array_completeness=1
+        out.write(0x00); out.write(0x01) // numNalus = 1
+        out.write((nalu.size shr 8) and 0xFF)
+        out.write(nalu.size and 0xFF)
+        out.write(nalu)
+    }
+
+    /**
+     * Converts an HEVC Annex-B frame into an Enhanced-RTMP 'hvc1' CodedFramesX video tag.
+     */
+    fun buildHevcVideoTag(annexBData: ByteArray, hintKeyframe: Boolean): Pair<ByteArray, Boolean>? {
+        val nalus = splitAnnexBNalus(annexBData)
+        val filtered = ArrayList<ByteArray>(nalus.size)
+        var detectedIrap = false
+        for (nalu in nalus) {
+            if (nalu.isEmpty()) continue
+            val type = (nalu[0].toInt() shr 1) and 0x3F
+            when (type) {
+                HEVC_NALU_AUD, HEVC_NALU_VPS, HEVC_NALU_SPS, HEVC_NALU_PPS -> continue
+                else -> {
+                    if (isHevcKeyframeNalu(nalu)) detectedIrap = true
+                    filtered += nalu
+                }
+            }
+        }
+        if (filtered.isEmpty()) return null
+        val isKeyframe = hintKeyframe || detectedIrap
+        val out = ByteArrayOutputStream(annexBData.size + 32)
+        // IsExHeader=1 | FrameType (1=key, 2=inter) | PacketType=3 (CodedFramesX, zero CTS)
+        out.write(if (isKeyframe) 0x93 else 0xA3)
+        out.write('h'.code); out.write('v'.code); out.write('c'.code); out.write('1'.code)
+        for (nalu in filtered) {
+            val len = nalu.size
+            out.write((len shr 24) and 0xFF)
+            out.write((len shr 16) and 0xFF)
+            out.write((len shr 8) and 0xFF)
+            out.write(len and 0xFF)
+            out.write(nalu)
+        }
+        return out.toByteArray() to isKeyframe
+    }
+
+    fun validateHevcSequenceHeader(tag: ByteArray): String? {
+        if (tag.size < 30) return "HEVC sequence header too short (${tag.size} bytes)"
+        if ((tag[0].toInt() and 0xFF) != 0x90) return "Expected Enhanced-RTMP keyframe SequenceStart byte 0x90"
+        val fourCc = String(tag, 1, 4, Charsets.US_ASCII)
+        if (fourCc != "hvc1") return "Expected FourCC 'hvc1', got '$fourCc'"
+        if ((tag[5].toInt() and 0xFF) != 0x01) return "Expected HEVCDecoderConfigurationRecord version 1"
+        if ((tag[27].toInt() and 0xFF) < 3) return "Expected at least 3 parameter arrays (VPS/SPS/PPS)"
+        return null
+    }
+
+    fun validateHevcVideoTag(tag: ByteArray, requireKeyframe: Boolean = false): String? {
+        if (tag.size <= 9) return "HEVC video tag too short (${tag.size} bytes)"
+        val b0 = tag[0].toInt() and 0xFF
+        if (b0 != 0x93 && b0 != 0xA3) return "Invalid Enhanced-RTMP HEVC CodedFramesX byte 0x${b0.toString(16)}"
+        if (requireKeyframe && b0 != 0x93) return "Expected HEVC keyframe byte 0x93"
+        val fourCc = String(tag, 1, 4, Charsets.US_ASCII)
+        if (fourCc != "hvc1") return "Expected FourCC 'hvc1', got '$fourCc'"
+        var offset = 5
+        var sawIrap = false
+        while (offset < tag.size) {
+            if (offset + 4 > tag.size) return "Truncated HEVC NALU length at offset $offset"
+            val len = ((tag[offset].toInt() and 0xFF) shl 24) or
+                ((tag[offset + 1].toInt() and 0xFF) shl 16) or
+                ((tag[offset + 2].toInt() and 0xFF) shl 8) or
+                (tag[offset + 3].toInt() and 0xFF)
+            offset += 4
+            if (len <= 0 || offset + len > tag.size) return "Invalid HEVC NALU length ($len)"
+            if (isHevcKeyframeNalu(tag.copyOfRange(offset, offset + 1))) sawIrap = true
+            offset += len
+        }
+        if (requireKeyframe && !sawIrap) return "HEVC keyframe tag is missing an IRAP/IDR slice"
+        return null
+    }
 }

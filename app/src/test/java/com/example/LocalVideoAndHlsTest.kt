@@ -161,7 +161,7 @@ class LocalVideoAndHlsTest {
         assertEquals(30, vertical.fps)
 
         assertTrue(StreamPreset.entries.all { it.keyframeIntervalSec in 1..4 })
-        assertTrue(StreamPreset.entries.all { it.videoBitrateKbps in 1000..6000 })
+        assertTrue(StreamPreset.entries.all { it.videoBitrateKbps in 600..25_000 })
     }
 
     @Test

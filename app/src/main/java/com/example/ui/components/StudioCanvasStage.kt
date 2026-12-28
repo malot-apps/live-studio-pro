@@ -51,6 +51,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
@@ -84,15 +85,21 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.broadcast.FacebookVideoOnlyCaptureController
 import com.example.model.BroadcastState
+import com.example.model.FacebookCaptureMode
+import com.example.model.FacebookVideoCaptureState
+import com.example.model.FacebookVideoCaptureStatus
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
+import com.example.model.OutputResolution
 import com.example.model.PipLayout
 import com.example.model.ScreenCaptureState
 import com.example.model.ScreenCaptureStatus
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
+import com.example.model.VideoCodec
 import com.example.model.VideoSourceType
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurface
@@ -136,6 +143,13 @@ fun StudioCanvasStage(
     pipScale: Float = 0.28f,
     broadcastState: BroadcastState = BroadcastState.Idle,
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    facebookCaptureMode: FacebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
+    facebookVideoCaptureState: FacebookVideoCaptureState = FacebookVideoCaptureState(),
+    outputResolution: OutputResolution = OutputResolution.P720,
+    targetFps: Int = 30,
+    videoCodec: VideoCodec = VideoCodec.H264,
+    onFacebookVideoOnlyFrame: (Bitmap, Int, Int) -> Unit = { _, _, _ -> },
+    onFacebookVideoCaptureStateChanged: (FacebookVideoCaptureState) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -247,6 +261,11 @@ fun StudioCanvasStage(
                         if (!facebookEmbedUrl.isNullOrBlank()) {
                             FacebookSafeWebView(
                                 pluginUrl = facebookEmbedUrl,
+                                videoOnlyCaptureEnabled = facebookCaptureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW,
+                                targetFps = targetFps,
+                                videoCaptureState = facebookVideoCaptureState,
+                                onFrameCaptured = onFacebookVideoOnlyFrame,
+                                onCaptureStateChanged = onFacebookVideoCaptureStateChanged,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
@@ -350,18 +369,33 @@ fun StudioCanvasStage(
                 )
             }
 
-            // 4. Compact resolution / format corner tag inside stage bezel (preview only)
+            // 4. Compact resolution / format / FPS / codec corner tag inside stage bezel (preview only)
+            val resolvedDims = remember(outputResolution, outputFormat) {
+                outputResolution.resolveDimensions(outputFormat)
+            }
+            val liveCast = broadcastState as? BroadcastState.Live
             Surface(
                 shape = RoundedCornerShape(4.dp),
-                color = ObsidianBg.copy(alpha = 0.72f),
+                color = ObsidianBg.copy(alpha = 0.78f),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(6.dp),
+                    .padding(6.dp)
+                    .testTag("stage_output_badge"),
             ) {
+                val badgeText = if (liveCast != null && liveCast.outputWidth > 0 && liveCast.outputHeight > 0) {
+                    val scaleFlag = when {
+                        liveCast.isGenuine4K -> " • 4K"
+                        liveCast.isUpscaled -> " • UP"
+                        else -> ""
+                    }
+                    "${liveCast.outputWidth}×${liveCast.outputHeight}@${liveCast.targetFps} • ${liveCast.videoCodecLabel}$scaleFlag"
+                } else {
+                    "${resolvedDims.width}×${resolvedDims.height}@$targetFps • ${videoCodec.shortLabel}"
+                }
                 Text(
-                    text = "${outputFormat.shortLabel} • ${outputFormat.width}×${outputFormat.height}",
+                    text = badgeText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = StudioTextSecondary,
+                    color = if (liveCast?.isUpscaled == true) SignalAmber else StudioTextSecondary,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -369,9 +403,15 @@ fun StudioCanvasStage(
             // 4b. Pro telemetry HUD inside top-right bezel while broadcasting (preview only — never encoded)
             when (broadcastState) {
                 is BroadcastState.Live -> {
+                    val healthColor = when (broadcastState.connectionHealthLabel) {
+                        "GOOD" -> SignalEmerald
+                        "LIMITED" -> SignalCyan
+                        "CONGESTED" -> SignalAmber
+                        else -> TallyLive
+                    }
                     Surface(
                         shape = RoundedCornerShape(4.dp),
-                        color = ObsidianBg.copy(alpha = 0.78f),
+                        color = ObsidianBg.copy(alpha = 0.80f),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(6.dp)
@@ -385,10 +425,10 @@ fun StudioCanvasStage(
                             Box(
                                 modifier = Modifier
                                     .size(6.dp)
-                                    .background(TallyLive, CircleShape),
+                                    .background(healthColor, CircleShape),
                             )
                             Text(
-                                text = "${broadcastState.bitrateKbps} kbps • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)} fps • ${broadcastState.droppedFrames} drop",
+                                text = "${broadcastState.bitrateKbps}k • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)}fps • ${broadcastState.droppedFrames}d",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = StudioTextPrimary,
                             )
@@ -407,14 +447,44 @@ fun StudioCanvasStage(
                 else -> {
                     when {
                         activeSource == VideoSourceType.FACEBOOK_EMBED && !facebookEmbedUrl.isNullOrBlank() -> {
-                            StageStatusBadge(
-                                label = "PREVIEW ONLY • NOT LIVE",
-                                accent = SignalAmber,
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(6.dp)
-                                    .testTag("stage_preview_only_badge"),
-                            )
+                            when {
+                                facebookCaptureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW -> {
+                                    val (label, accent) = when (facebookVideoCaptureState.status) {
+                                        FacebookVideoCaptureStatus.CAPTURING ->
+                                            "VIDEO ONLY • ${facebookVideoCaptureState.playerRectWidthPx}×${facebookVideoCaptureState.playerRectHeightPx}" to SignalEmerald
+                                        FacebookVideoCaptureStatus.DRM_PROTECTED ->
+                                            "DRM PROTECTED" to TallyLive
+                                        FacebookVideoCaptureStatus.NO_VIDEO_FOUND ->
+                                            "NO VIDEO FOUND" to SignalAmber
+                                        FacebookVideoCaptureStatus.UNSUPPORTED ->
+                                            "UNSUPPORTED" to TallyLive
+                                        FacebookVideoCaptureStatus.ERROR ->
+                                            "CAPTURE ERROR" to TallyLive
+                                        FacebookVideoCaptureStatus.PAUSED ->
+                                            "PLAYER PAUSED" to SignalAmber
+                                        else ->
+                                            "LOCATING VIDEO…" to SignalCyan
+                                    }
+                                    StageStatusBadge(
+                                        label = label,
+                                        accent = accent,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .testTag("stage_video_only_badge"),
+                                    )
+                                }
+                                else -> {
+                                    StageStatusBadge(
+                                        label = "PREVIEW ONLY • NOT LIVE",
+                                        accent = SignalAmber,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .testTag("stage_preview_only_badge"),
+                                    )
+                                }
+                            }
                         }
                         activeSource == VideoSourceType.SCREEN_CAPTURE && screenCaptureState.status == ScreenCaptureStatus.PROTECTED_OR_BLANK -> {
                             StageStatusBadge(
@@ -975,16 +1045,65 @@ private fun CameraXLivePreview(
 @Composable
 private fun FacebookSafeWebView(
     pluginUrl: String,
+    videoOnlyCaptureEnabled: Boolean = false,
+    targetFps: Int = 20,
+    videoCaptureState: FacebookVideoCaptureState = FacebookVideoCaptureState(),
+    onFrameCaptured: (Bitmap, Int, Int) -> Unit = { _, _, _ -> },
+    onCaptureStateChanged: (FacebookVideoCaptureState) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    var loadError by remember(pluginUrl) { mutableStateOf<String?>(null) }
-    var pageStatus by remember(pluginUrl) { mutableStateOf("Loading…") }
+    var loadError by remember(pluginUrl, videoOnlyCaptureEnabled) { mutableStateOf<String?>(null) }
+    var pageStatus by remember(pluginUrl, videoOnlyCaptureEnabled) { mutableStateOf("Loading…") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var pageLoaded by remember(pluginUrl, videoOnlyCaptureEnabled) { mutableStateOf(false) }
+
+    val loadDirectUrl = remember(pluginUrl, videoOnlyCaptureEnabled) {
+        videoOnlyCaptureEnabled && !pluginUrl.contains("plugins/video.php", ignoreCase = true)
+    }
     val safeHtml = remember(pluginUrl) { FacebookEmbedParser.buildSafeEmbedHtml(pluginUrl) }
+    val loadSignature = remember(pluginUrl, loadDirectUrl) {
+        if (loadDirectUrl) "DIRECT:$pluginUrl" else "EMBED:$safeHtml"
+    }
+
+    val latestOnFrame by rememberUpdatedState(onFrameCaptured)
+    val latestOnState by rememberUpdatedState(onCaptureStateChanged)
+    val controller = remember {
+        FacebookVideoOnlyCaptureController(
+            onFrameCaptured = { bmp, srcW, srcH -> latestOnFrame(bmp, srcW, srcH) },
+            onStateChanged = { st -> latestOnState(st) },
+        )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            controller.stop()
+        }
+    }
+
+    LaunchedEffect(videoOnlyCaptureEnabled, pageLoaded, webViewRef, targetFps, loadSignature) {
+        val wv = webViewRef
+        if (videoOnlyCaptureEnabled && pageLoaded && wv != null && loadError == null) {
+            controller.start(wv, fps = targetFps.coerceIn(5, 30))
+        } else {
+            controller.stop()
+            if (!videoOnlyCaptureEnabled) {
+                latestOnState(FacebookVideoCaptureState(status = FacebookVideoCaptureStatus.IDLE, isEnabled = false))
+            }
+        }
+    }
+
+    LaunchedEffect(targetFps) {
+        if (videoOnlyCaptureEnabled) {
+            controller.updateTargetFps(targetFps)
+        }
+    }
+
     val allowedHosts = remember {
         setOf(
             "facebook.com",
             "www.facebook.com",
             "m.facebook.com",
+            "mbasic.facebook.com",
             "web.facebook.com",
             "fb.watch",
             "www.fb.watch",
@@ -1022,16 +1141,23 @@ private fun FacebookSafeWebView(
                             val scheme = uri.scheme?.lowercase()
                             val host = uri.host?.lowercase()
                             // Allow only HTTPS navigation within Facebook domains
-                            return !(scheme == "https" && host != null && host in allowedHosts)
+                            return !(scheme == "https" && host != null &&
+                                (host in allowedHosts || host.endsWith(".facebook.com")))
                         }
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                            pageLoaded = false
                             pageStatus = "Loading…"
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
+                            pageLoaded = true
                             if (loadError == null) {
-                                pageStatus = "Loaded (Preview Only)"
+                                pageStatus = if (videoOnlyCaptureEnabled) {
+                                    "Video-Only Isolation Active"
+                                } else {
+                                    "Loaded (Preview Only)"
+                                }
                             }
                         }
 
@@ -1042,50 +1168,101 @@ private fun FacebookSafeWebView(
                         ) {
                             if (request?.isForMainFrame == true) {
                                 pageStatus = "Blocked / Error"
-                                loadError = error?.description?.toString() ?: "Unable to load Facebook embed."
+                                loadError = error?.description?.toString() ?: "Unable to load Facebook video page."
+                                if (videoOnlyCaptureEnabled) {
+                                    latestOnState(
+                                        FacebookVideoCaptureState(
+                                            status = FacebookVideoCaptureStatus.ERROR,
+                                            isEnabled = true,
+                                            statusDetail = loadError.orEmpty(),
+                                            lastError = loadError.orEmpty(),
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
-                    tag = safeHtml
-                    loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                    tag = loadSignature
+                    if (loadDirectUrl) {
+                        loadUrl(pluginUrl)
+                    } else {
+                        loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                    }
+                    webViewRef = this
                 }
             },
             update = { webView ->
-                if (webView.tag != safeHtml) {
-                    webView.tag = safeHtml
-                    webView.loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                webViewRef = webView
+                if (webView.tag != loadSignature) {
+                    webView.tag = loadSignature
+                    pageLoaded = false
+                    if (loadDirectUrl) {
+                        webView.loadUrl(pluginUrl)
+                    } else {
+                        webView.loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                    }
                 }
             },
             modifier = Modifier.fillMaxSize(),
         )
+
+        val statusLabel = when {
+            loadError != null -> "Blocked / Error"
+            videoOnlyCaptureEnabled -> when (videoCaptureState.status) {
+                FacebookVideoCaptureStatus.CAPTURING ->
+                    "Video-Only • ${videoCaptureState.playerRectWidthPx}×${videoCaptureState.playerRectHeightPx} • ${videoCaptureState.framesCaptured}f"
+                else -> videoCaptureState.status.label
+            }
+            else -> pageStatus
+        }
+        val statusColor = when {
+            loadError != null -> TallyLive
+            videoOnlyCaptureEnabled && videoCaptureState.status == FacebookVideoCaptureStatus.CAPTURING -> SignalEmerald
+            videoOnlyCaptureEnabled && videoCaptureState.hasError -> TallyLive
+            videoOnlyCaptureEnabled -> SignalAmber
+            pageStatus.startsWith("Loaded") -> SignalEmerald
+            else -> StudioTextSecondary
+        }
+
         Surface(
-            color = ObsidianBg.copy(alpha = 0.72f),
+            color = ObsidianBg.copy(alpha = 0.78f),
             shape = RoundedCornerShape(4.dp),
             modifier = Modifier
                 .align(Alignment.BottomStart)
-                .padding(start = 6.dp, bottom = 32.dp),
+                .padding(start = 6.dp, bottom = 32.dp)
+                .testTag("fb_webview_status_pill"),
         ) {
             Text(
-                text = pageStatus,
+                text = statusLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = when {
-                    loadError != null -> TallyLive
-                    pageStatus.startsWith("Loaded") -> SignalEmerald
-                    else -> StudioTextSecondary
-                },
+                color = statusColor,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
             )
         }
-        loadError?.let { err ->
+
+        val overlayWarning = when {
+            loadError != null -> "Facebook video blocked or unreachable: $loadError"
+            videoOnlyCaptureEnabled && videoCaptureState.status == FacebookVideoCaptureStatus.DRM_PROTECTED ->
+                "DRM-protected Facebook video detected. Capture halted honestly — DRM cannot be bypassed."
+            videoOnlyCaptureEnabled && videoCaptureState.status == FacebookVideoCaptureStatus.UNSUPPORTED ->
+                videoCaptureState.statusDetail.ifBlank { "Video-only capture unsupported on this device or URL." }
+            videoOnlyCaptureEnabled && videoCaptureState.status == FacebookVideoCaptureStatus.ERROR ->
+                videoCaptureState.statusDetail.ifBlank { "Video-only PixelCopy error." }
+            else -> null
+        }
+
+        overlayWarning?.let { msg ->
             Surface(
-                color = ObsidianBg.copy(alpha = 0.9f),
+                color = ObsidianBg.copy(alpha = 0.92f),
                 shape = RoundedCornerShape(8.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, TallyLive),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .testTag("fb_webview_error_overlay"),
             ) {
                 Text(
-                    text = "Facebook embed blocked or unreachable: $err",
+                    text = msg,
                     style = MaterialTheme.typography.bodySmall,
                     color = SignalAmber,
                     modifier = Modifier.padding(12.dp),

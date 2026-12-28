@@ -139,7 +139,7 @@ class StudioProFeaturesTest {
 
     @Test
     fun studioModels_defaultsAndEnumLookups() {
-        assertEquals(5, StudioTab.entries.size)
+        assertEquals(6, StudioTab.entries.size)
         assertEquals(LayerType.TICKER, LayerType.fromId("ticker"))
         assertEquals(LayerAnimation.SCROLL, LayerAnimation.fromId("scroll"))
         assertEquals(PipLayout.SIDE_BY_SIDE, PipLayout.fromId("split"))

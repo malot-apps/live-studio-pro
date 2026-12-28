@@ -32,25 +32,27 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AutoAwesomeMosaic
-import androidx.compose.material.icons.outlined.Cast
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Dashboard
-import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Videocam
-import androidx.compose.material.icons.rounded.AutoAwesomeMosaic
-import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.RadioButtonChecked
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
@@ -73,6 +75,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -81,7 +84,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.model.BroadcastState
+import com.example.model.FacebookCaptureMode
+import com.example.model.FacebookVideoCaptureState
 import com.example.model.LayerType
 import com.example.model.NetworkHealth
 import com.example.model.RecordedVideoItem
@@ -90,23 +96,15 @@ import com.example.model.ScreenCaptureState
 import com.example.model.StudioTab
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
-import com.example.ui.components.AudioAndFormatPanel
-import com.example.ui.components.LayersPanel
+import com.example.ui.components.AnalyticsPanel
+import com.example.ui.components.DashboardPanel
+import com.example.ui.components.GuidedSetupDialog
 import com.example.ui.components.ScenesPanel
+import com.example.ui.components.SettingsPanel
 import com.example.ui.components.SourcesPanel
-import com.example.ui.components.StreamPanel
 import com.example.ui.components.StudioCanvasStage
-import com.example.ui.theme.ConsoleBorder
-import com.example.ui.theme.ConsoleSurface
-import com.example.ui.theme.ConsoleSurfaceHigh
-import com.example.ui.theme.ObsidianBg
-import com.example.ui.theme.SignalAmber
-import com.example.ui.theme.SignalCyan
-import com.example.ui.theme.SignalCyanDim
-import com.example.ui.theme.StudioTextPrimary
-import com.example.ui.theme.StudioTextSecondary
-import com.example.ui.theme.TallyLive
-import com.example.ui.theme.TallyLiveDim
+import com.example.ui.components.StudioWorkspacePanel
+import com.example.ui.theme.StudioTheme
 import java.util.Locale
 
 @Composable
@@ -131,6 +129,25 @@ fun StudioScreen(
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
     onOpenExternalUrl: (String) -> Unit = {},
 ) {
+    val p = StudioTheme.palette
+    // Collect video-only WebView capture state cleanly
+    val facebookVideoCaptureState by viewModel.facebookVideoCaptureState.collectAsStateWithLifecycle()
+
+    if (uiState.showGuidedSetupDialog) {
+        GuidedSetupDialog(
+            capabilities = uiState.deviceCapabilities,
+            networkHealth = networkHealth,
+            activeSource = uiState.activeSource,
+            rtmpSettings = uiState.rtmpSettings,
+            onApplyRecommended = viewModel::applyRecommendedSettings,
+            onSelectSourceTab = viewModel::selectTab,
+            onUpdateRtmpSettings = viewModel::updateRtmpSettings,
+            onApplyFacebookPreset = viewModel::applyFacebookRtmpsPreset,
+            onComplete = viewModel::completeGuidedSetup,
+            onDismiss = viewModel::dismissGuidedSetup,
+        )
+    }
+
     // Back exits fullscreen preview before leaving app
     BackHandler(enabled = uiState.isFullscreenPreview) {
         viewModel.toggleFullscreenPreview(false)
@@ -142,6 +159,7 @@ fun StudioScreen(
             broadcastState = broadcastState,
             screenPreviewBitmap = screenPreviewBitmap,
             screenCaptureState = screenCaptureState,
+            facebookVideoCaptureState = facebookVideoCaptureState,
             networkHealth = networkHealth,
             recordingState = recordingState,
             viewModel = viewModel,
@@ -153,7 +171,7 @@ fun StudioScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg),
+            .background(p.bg),
     ) {
         val isWide = maxWidth >= 840.dp
 
@@ -168,7 +186,7 @@ fun StudioScreen(
                     activeTab = uiState.activeTab,
                     onSelectTab = viewModel::selectTab,
                 )
-                VerticalDivider(color = ConsoleBorder, thickness = 1.dp)
+                VerticalDivider(color = p.border, thickness = 1.dp)
 
                 Column(modifier = Modifier.weight(1.25f).fillMaxHeight()) {
                     val activeSceneLabel = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty()
@@ -181,7 +199,7 @@ fun StudioScreen(
                         isFullscreen = false,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
-                    HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
+                    HorizontalDivider(color = p.border, thickness = 1.dp)
                     StudioCanvasStage(
                         outputFormat = uiState.outputFormat,
                         activeSource = uiState.activeSource,
@@ -203,9 +221,16 @@ fun StudioScreen(
                         pipScale = uiState.pipScale,
                         broadcastState = broadcastState,
                         screenCaptureState = screenCaptureState,
+                        facebookCaptureMode = uiState.facebookCaptureMode,
+                        facebookVideoCaptureState = facebookVideoCaptureState,
+                        outputResolution = uiState.rtmpSettings.outputResolution,
+                        targetFps = uiState.rtmpSettings.safeFps(),
+                        videoCodec = uiState.rtmpSettings.videoCodec,
+                        onFacebookVideoOnlyFrame = viewModel::onFacebookVideoOnlyFrame,
+                        onFacebookVideoCaptureStateChanged = viewModel::onFacebookVideoCaptureStateChanged,
                         modifier = Modifier.weight(1f),
                     )
-                    HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
+                    HorizontalDivider(color = p.border, thickness = 1.dp)
                     StudioActionDock(
                         broadcastState = broadcastState,
                         recordingState = recordingState,
@@ -219,13 +244,13 @@ fun StudioScreen(
                     )
                 }
 
-                VerticalDivider(color = ConsoleBorder, thickness = 1.dp)
+                VerticalDivider(color = p.border, thickness = 1.dp)
 
                 Column(
                     modifier = Modifier
                         .weight(0.95f)
                         .fillMaxHeight()
-                        .background(ConsoleSurface),
+                        .background(p.surface),
                 ) {
                     StatusAndErrorBanners(
                         statusBanner = uiState.statusBanner,
@@ -250,6 +275,7 @@ fun StudioScreen(
                         onPlayRecording = onPlayRecording,
                         onShareRecording = onShareRecording,
                         screenCaptureState = screenCaptureState,
+                        facebookVideoCaptureState = facebookVideoCaptureState,
                         onOpenExternalUrl = onOpenExternalUrl,
                         modifier = Modifier.weight(1f),
                     )
@@ -257,8 +283,9 @@ fun StudioScreen(
             }
         } else {
             // Compact Phone Studio Layout
+            val stageWeight = uiState.workspaceDensity.previewWeight.coerceIn(0.30f, 0.52f)
             Scaffold(
-                containerColor = ObsidianBg,
+                containerColor = p.bg,
                 contentWindowInsets = WindowInsets.safeDrawing,
                 bottomBar = {
                     StudioBottomBar(
@@ -282,7 +309,7 @@ fun StudioScreen(
                         isFullscreen = false,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
-                    HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
+                    HorizontalDivider(color = p.border, thickness = 1.dp)
 
                     StudioCanvasStage(
                         outputFormat = uiState.outputFormat,
@@ -305,12 +332,19 @@ fun StudioScreen(
                         pipScale = uiState.pipScale,
                         broadcastState = broadcastState,
                         screenCaptureState = screenCaptureState,
+                        facebookCaptureMode = uiState.facebookCaptureMode,
+                        facebookVideoCaptureState = facebookVideoCaptureState,
+                        outputResolution = uiState.rtmpSettings.outputResolution,
+                        targetFps = uiState.rtmpSettings.safeFps(),
+                        videoCodec = uiState.rtmpSettings.videoCodec,
+                        onFacebookVideoOnlyFrame = viewModel::onFacebookVideoOnlyFrame,
+                        onFacebookVideoCaptureStateChanged = viewModel::onFacebookVideoCaptureStateChanged,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(0.42f),
+                            .weight(stageWeight),
                     )
 
-                    HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
+                    HorizontalDivider(color = p.border, thickness = 1.dp)
 
                     StudioActionDock(
                         broadcastState = broadcastState,
@@ -331,13 +365,13 @@ fun StudioScreen(
                         onDismissError = { viewModel.broadcastEngine.stopBroadcast() },
                     )
 
-                    HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
+                    HorizontalDivider(color = p.border, thickness = 1.dp)
 
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(0.58f)
-                            .background(ConsoleSurface),
+                            .weight(1f - stageWeight)
+                            .background(p.surface),
                     ) {
                         ActivePanelContent(
                             uiState = uiState,
@@ -356,6 +390,7 @@ fun StudioScreen(
                             onPlayRecording = onPlayRecording,
                             onShareRecording = onShareRecording,
                             screenCaptureState = screenCaptureState,
+                            facebookVideoCaptureState = facebookVideoCaptureState,
                             onOpenExternalUrl = onOpenExternalUrl,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -372,15 +407,17 @@ private fun FullscreenPreviewLayout(
     broadcastState: BroadcastState,
     screenPreviewBitmap: Bitmap?,
     screenCaptureState: ScreenCaptureState,
+    facebookVideoCaptureState: FacebookVideoCaptureState,
     networkHealth: NetworkHealth,
     recordingState: RecordingState,
     viewModel: StudioViewModel,
     onRequestCameraPermission: () -> Unit,
 ) {
+    val p = StudioTheme.palette
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg)
+            .background(p.bg)
             .windowInsetsPadding(WindowInsets.safeDrawing),
     ) {
         val activeSceneLabel = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty()
@@ -414,6 +451,13 @@ private fun FullscreenPreviewLayout(
             pipScale = uiState.pipScale,
             broadcastState = broadcastState,
             screenCaptureState = screenCaptureState,
+            facebookCaptureMode = uiState.facebookCaptureMode,
+            facebookVideoCaptureState = facebookVideoCaptureState,
+            outputResolution = uiState.rtmpSettings.outputResolution,
+            targetFps = uiState.rtmpSettings.safeFps(),
+            videoCodec = uiState.rtmpSettings.videoCodec,
+            onFacebookVideoOnlyFrame = viewModel::onFacebookVideoOnlyFrame,
+            onFacebookVideoCaptureStateChanged = viewModel::onFacebookVideoCaptureStateChanged,
             modifier = Modifier.weight(1f),
         )
         StudioActionDock(
@@ -440,6 +484,7 @@ private fun StudioTopBar(
     isFullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
 ) {
+    val p = StudioTheme.palette
     val pulse = rememberInfiniteTransition(label = "tallyPulse")
     val dotAlpha by pulse.animateFloat(
         initialValue = 1f,
@@ -455,7 +500,7 @@ private fun StudioTopBar(
         broadcastState is BroadcastState.Reconnecting
     val isError = broadcastState is BroadcastState.Error
 
-    Surface(color = ConsoleSurface) {
+    Surface(color = p.surface) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -471,13 +516,13 @@ private fun StudioTopBar(
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = when {
-                        isLive -> TallyLive
-                        isPublishing -> SignalCyan
-                        isConnecting -> SignalAmber
-                        isError -> TallyLiveDim
-                        else -> ConsoleSurfaceHigh
+                        isLive -> p.live
+                        isPublishing -> p.accent
+                        isConnecting -> p.warn
+                        isError -> p.liveDim
+                        else -> p.surfaceHigh
                     },
-                    border = if (!isLive && !isPublishing && !isConnecting) BorderStroke(1.dp, ConsoleBorder) else null,
+                    border = if (!isLive && !isPublishing && !isConnecting) BorderStroke(1.dp, p.border) else null,
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -490,10 +535,10 @@ private fun StudioTopBar(
                                 .alpha(if (isLive || isPublishing || isConnecting) dotAlpha else 1f)
                                 .background(
                                     color = when {
-                                        isLive -> StudioTextPrimary
-                                        isPublishing || isConnecting -> ObsidianBg
-                                        isError -> TallyLive
-                                        else -> StudioTextSecondary
+                                        isLive -> p.onLive
+                                        isPublishing || isConnecting -> p.onAccent
+                                        isError -> p.live
+                                        else -> p.textSecondary
                                     },
                                     shape = CircleShape,
                                 ),
@@ -512,10 +557,10 @@ private fun StudioTopBar(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = when {
-                                isLive -> StudioTextPrimary
-                                isPublishing || isConnecting -> ObsidianBg
-                                isError -> TallyLive
-                                else -> StudioTextSecondary
+                                isLive -> p.onLive
+                                isPublishing || isConnecting -> p.onAccent
+                                isError -> p.live
+                                else -> p.textSecondary
                             },
                         )
                     }
@@ -525,7 +570,7 @@ private fun StudioTopBar(
                     Text(
                         text = "Live Studio Pro",
                         style = MaterialTheme.typography.titleSmall,
-                        color = StudioTextPrimary,
+                        color = p.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -537,7 +582,7 @@ private fun StudioTopBar(
                             else -> if (activeSceneName.isNotBlank()) "$activeSceneName • ${activeSource.label}" else activeSource.label
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = StudioTextSecondary,
+                        color = p.textSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -547,15 +592,15 @@ private fun StudioTopBar(
             if (recordingState.isRecording) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = TallyLiveDim,
-                    border = BorderStroke(1.dp, TallyLive),
+                    color = p.liveDim,
+                    border = BorderStroke(1.dp, p.live),
                     modifier = Modifier.padding(end = 4.dp),
                 ) {
                     Text(
                         text = "REC ${recordingState.durationSec}s",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = TallyLive,
+                        color = p.live,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     )
                 }
@@ -564,7 +609,7 @@ private fun StudioTopBar(
             Icon(
                 imageVector = if (networkHealth.isConnected) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
                 contentDescription = "Network ${networkHealth.qualityLabel}",
-                tint = if (networkHealth.isConnected) SignalCyan else TallyLive,
+                tint = if (networkHealth.isConnected) p.accent else p.live,
                 modifier = Modifier
                     .padding(horizontal = 4.dp)
                     .size(18.dp),
@@ -577,7 +622,7 @@ private fun StudioTopBar(
                 Icon(
                     imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                     contentDescription = if (isFullscreen) "Exit fullscreen preview" else "Enter fullscreen preview",
-                    tint = StudioTextPrimary,
+                    tint = p.textPrimary,
                 )
             }
         }
@@ -596,6 +641,7 @@ private fun StudioActionDock(
     onToggleMic: () -> Unit,
     onToggleGrid: () -> Unit,
 ) {
+    val p = StudioTheme.palette
     val isLive = broadcastState is BroadcastState.Live
     val isBusy = broadcastState is BroadcastState.Connecting ||
         broadcastState is BroadcastState.Publishing ||
@@ -603,7 +649,7 @@ private fun StudioActionDock(
         broadcastState is BroadcastState.Preparing ||
         broadcastState is BroadcastState.Stopping
 
-    Surface(color = ConsoleSurface) {
+    Surface(color = p.surface) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -615,8 +661,8 @@ private fun StudioActionDock(
             Surface(
                 onClick = onToggleMic,
                 shape = RoundedCornerShape(10.dp),
-                color = if (isMicMuted) TallyLiveDim else ConsoleSurfaceHigh,
-                border = BorderStroke(1.dp, if (isMicMuted) TallyLive else ConsoleBorder),
+                color = if (isMicMuted) p.liveDim else p.surfaceHigh,
+                border = BorderStroke(1.dp, if (isMicMuted) p.live else p.border),
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("mute_mic_button"),
@@ -625,7 +671,7 @@ private fun StudioActionDock(
                     Icon(
                         imageVector = if (isMicMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                         contentDescription = if (isMicMuted) "Unmute master audio" else "Mute master audio",
-                        tint = if (isMicMuted) TallyLive else StudioTextPrimary,
+                        tint = if (isMicMuted) p.live else p.textPrimary,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -635,8 +681,8 @@ private fun StudioActionDock(
             Surface(
                 onClick = onToggleGrid,
                 shape = RoundedCornerShape(10.dp),
-                color = if (showSafeGrid) SignalCyanDim else ConsoleSurfaceHigh,
-                border = BorderStroke(1.dp, if (showSafeGrid) SignalCyan else ConsoleBorder),
+                color = if (showSafeGrid) p.accentDim else p.surfaceHigh,
+                border = BorderStroke(1.dp, if (showSafeGrid) p.accent else p.border),
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("toggle_grid_button"),
@@ -645,7 +691,7 @@ private fun StudioActionDock(
                     Icon(
                         imageVector = Icons.Rounded.GridOn,
                         contentDescription = "Toggle safe-area grid",
-                        tint = if (showSafeGrid) SignalCyan else StudioTextSecondary,
+                        tint = if (showSafeGrid) p.accent else p.textSecondary,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -655,8 +701,8 @@ private fun StudioActionDock(
             Surface(
                 onClick = onToggleRecording,
                 shape = RoundedCornerShape(10.dp),
-                color = if (recordingState.isRecording) TallyLive else ConsoleSurfaceHigh,
-                border = BorderStroke(1.dp, if (recordingState.isRecording) TallyLive else ConsoleBorder),
+                color = if (recordingState.isRecording) p.live else p.surfaceHigh,
+                border = BorderStroke(1.dp, if (recordingState.isRecording) p.live else p.border),
                 modifier = Modifier
                     .size(48.dp)
                     .testTag("dock_record_button"),
@@ -665,7 +711,7 @@ private fun StudioActionDock(
                     Icon(
                         imageVector = if (recordingState.isRecording) Icons.Rounded.Stop else Icons.Rounded.RadioButtonChecked,
                         contentDescription = if (recordingState.isRecording) "Stop local recording" else "Start local MP4 recording",
-                        tint = if (recordingState.isRecording) StudioTextPrimary else TallyLive,
+                        tint = if (recordingState.isRecording) p.onLive else p.live,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -677,16 +723,16 @@ private fun StudioActionDock(
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = when {
-                        isLive -> TallyLive
-                        isBusy -> SignalAmber
-                        rtmpConfigured -> TallyLive
-                        else -> SignalCyan
+                        isLive -> p.live
+                        isBusy -> p.warn
+                        rtmpConfigured -> p.live
+                        else -> p.accent
                     },
                     contentColor = when {
-                        isLive -> StudioTextPrimary
-                        isBusy -> ObsidianBg
-                        rtmpConfigured -> StudioTextPrimary
-                        else -> ObsidianBg
+                        isLive -> p.onLive
+                        isBusy -> p.bg
+                        rtmpConfigured -> p.onLive
+                        else -> p.onAccent
                     },
                 ),
                 modifier = Modifier
@@ -696,7 +742,7 @@ private fun StudioActionDock(
             ) {
                 if (isBusy) {
                     CircularProgressIndicator(
-                        color = ObsidianBg,
+                        color = p.bg,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(18.dp),
                     )
@@ -734,11 +780,12 @@ private fun StatusAndErrorBanners(
     onDismissBanner: () -> Unit,
     onDismissError: () -> Unit,
 ) {
+    val p = StudioTheme.palette
     val errorState = broadcastState as? BroadcastState.Error
     AnimatedVisibility(visible = errorState != null) {
         if (errorState != null) {
             Surface(
-                color = TallyLiveDim,
+                color = p.liveDim,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -746,13 +793,13 @@ private fun StatusAndErrorBanners(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = TallyLive, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = p.live, modifier = Modifier.size(18.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(errorState.summary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = TallyLive)
-                        Text(errorState.details, style = MaterialTheme.typography.labelSmall, color = StudioTextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(errorState.summary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = p.live)
+                        Text(errorState.details, style = MaterialTheme.typography.labelSmall, color = p.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                     IconButton(onClick = onDismissError) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss error", tint = StudioTextPrimary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss error", tint = p.textPrimary, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -762,7 +809,7 @@ private fun StatusAndErrorBanners(
     AnimatedVisibility(visible = !statusBanner.isNullOrBlank()) {
         if (!statusBanner.isNullOrBlank()) {
             Surface(
-                color = SignalCyanDim,
+                color = p.accentDim,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -772,11 +819,11 @@ private fun StatusAndErrorBanners(
                     Text(
                         text = statusBanner,
                         style = MaterialTheme.typography.bodySmall,
-                        color = StudioTextPrimary,
+                        color = p.textPrimary,
                         modifier = Modifier.weight(1f),
                     )
                     IconButton(onClick = onDismissBanner) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss notice", tint = StudioTextPrimary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss notice", tint = p.textPrimary, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -802,37 +849,66 @@ private fun ActivePanelContent(
     onPlayRecording: (String) -> Unit,
     onShareRecording: (String) -> Unit,
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    facebookVideoCaptureState: FacebookVideoCaptureState = FacebookVideoCaptureState(),
     onOpenExternalUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     when (uiState.activeTab) {
-        StudioTab.SCENES -> ScenesPanel(
-            scenes = uiState.scenes,
-            activeSceneId = uiState.activeSceneId,
-            activeSource = uiState.activeSource,
-            pipLayout = uiState.pipLayout,
-            pipScale = uiState.pipScale,
+        StudioTab.DASHBOARD -> DashboardPanel(
+            uiState = uiState,
+            broadcastState = broadcastState,
             networkHealth = networkHealth,
-            recordingState = recordingState,
+            isScreenCaptureActive = isScreenCaptureActive,
+            onToggleBroadcast = viewModel::toggleBroadcast,
+            onSelectTab = viewModel::selectTab,
             onSwitchScene = viewModel::switchScene,
-            onSaveCurrentToScene = viewModel::saveCurrentToScene,
-            onAddScene = viewModel::addScene,
-            onDuplicateScene = viewModel::duplicateScene,
-            onRenameScene = viewModel::renameScene,
-            onDeleteScene = viewModel::deleteScene,
-            onSetPipLayout = viewModel::setPipLayout,
-            onSetPipScale = viewModel::setPipScale,
-            onQuickSource = { src ->
-                if (src == VideoSourceType.HLS_STREAM) {
-                    viewModel.selectTab(StudioTab.SOURCES)
-                } else {
-                    viewModel.setActiveSource(src)
-                }
-            },
-            onQuickPickVideos = onPickLocalVideos,
-            onQuickScreenCapture = onRequestScreenCapture,
-            playlist = uiState.playlist,
-            onUpdateSceneConfig = viewModel::updateSceneConfig,
+            onApplyRecommended = viewModel::applyRecommendedSettings,
+            onOpenGuidedSetup = viewModel::openGuidedSetup,
+            onDismissTooltips = { viewModel.setShowTooltips(false) },
+            modifier = modifier,
+        )
+
+        StudioTab.STUDIO -> StudioWorkspacePanel(
+            activeSubTab = uiState.activeStudioSubTab,
+            experienceMode = uiState.experienceMode,
+            showTooltips = uiState.showTooltips,
+            networkHealth = networkHealth,
+            audioMix = uiState.audioMix,
+            outputFormat = uiState.outputFormat,
+            rtmpSettings = uiState.rtmpSettings,
+            showSafeGrid = uiState.showSafeGrid,
+            layers = uiState.layers,
+            selectedLayerId = uiState.selectedLayerId,
+            activeSceneName = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty(),
+            deviceCapabilities = uiState.deviceCapabilities,
+            onSelectSubTab = viewModel::selectStudioSubTab,
+            onDismissTooltips = { viewModel.setShowTooltips(false) },
+            onUpdateAudioMix = viewModel::updateAudioMix,
+            onPickBgm = onPickBgmAudio,
+            onToggleBgmPlayPause = viewModel::toggleBgmPlayPause,
+            onClearBgm = viewModel::clearBgm,
+            onSelectFormat = viewModel::setOutputFormat,
+            onUpdateSettings = viewModel::updateRtmpSettings,
+            onToggleSafeGrid = viewModel::toggleSafeGrid,
+            onApplyStreamPreset = viewModel::applyStreamPreset,
+            onSelectLayer = viewModel::selectLayer,
+            onAddLayer = { viewModel.addLayer(it) },
+            onPickImageForLayer = onPickImageForLayer,
+            onUpdateLayer = viewModel::updateLayer,
+            onToggleVisibility = viewModel::toggleLayerVisibility,
+            onToggleLock = viewModel::toggleLayerLock,
+            onMoveOrder = viewModel::moveLayerOrder,
+            onDuplicateLayer = viewModel::duplicateLayer,
+            onDeleteLayer = viewModel::deleteLayer,
+            onAlignLayer = viewModel::alignLayer,
+            onApplyTemplate = viewModel::applyGraphicPreset,
+            onSetOutputResolution = viewModel::setOutputResolution,
+            onSetOutputFps = viewModel::setOutputFps,
+            onSetVideoCodec = viewModel::setVideoCodec,
+            onSetBitrateMode = viewModel::setBitrateMode,
+            onSetPreferHardwareEncoder = viewModel::setPreferHardwareEncoder,
+            onSetAdaptiveBitrateEnabled = viewModel::setAdaptiveBitrateEnabled,
+            onApplyRecommended = viewModel::applyRecommendedSettings,
             modifier = modifier,
         )
 
@@ -872,66 +948,94 @@ private fun ActivePanelContent(
             facebookCaptureMode = uiState.facebookCaptureMode,
             captureAudioSource = uiState.captureAudioSource,
             screenCaptureState = screenCaptureState,
+            facebookVideoCaptureState = facebookVideoCaptureState,
             onSetFacebookCaptureMode = viewModel::setFacebookCaptureMode,
             onSetCaptureAudioSource = viewModel::setCaptureAudioSource,
+            onLoadFacebookVideoOnly = { viewModel.loadFacebookEmbedToStage(FacebookCaptureMode.VIDEO_ONLY_WEBVIEW) },
             onOpenExternalUrl = onOpenExternalUrl,
             modifier = modifier,
         )
 
-        StudioTab.GRAPHICS -> LayersPanel(
-            layers = uiState.layers,
-            selectedLayerId = uiState.selectedLayerId,
-            onSelectLayer = viewModel::selectLayer,
-            onAddLayer = { viewModel.addLayer(it) },
-            onPickImageForLayer = onPickImageForLayer,
-            onUpdateLayer = viewModel::updateLayer,
-            onToggleVisibility = viewModel::toggleLayerVisibility,
-            onToggleLock = viewModel::toggleLayerLock,
-            onMoveOrder = viewModel::moveLayerOrder,
-            onDuplicateLayer = viewModel::duplicateLayer,
-            onDeleteLayer = viewModel::deleteLayer,
-            activeSceneName = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty(),
-            onAlignLayer = viewModel::alignLayer,
-            onApplyTemplate = viewModel::applyGraphicPreset,
-            modifier = modifier,
-        )
-
-        StudioTab.AUDIO -> AudioAndFormatPanel(
-            audioMix = uiState.audioMix,
-            outputFormat = uiState.outputFormat,
-            rtmpSettings = uiState.rtmpSettings,
-            showSafeGrid = uiState.showSafeGrid,
-            onUpdateAudioMix = viewModel::updateAudioMix,
-            onPickBgm = onPickBgmAudio,
-            onToggleBgmPlayPause = viewModel::toggleBgmPlayPause,
-            onClearBgm = viewModel::clearBgm,
-            onSelectFormat = viewModel::setOutputFormat,
-            onUpdateSettings = viewModel::updateRtmpSettings,
-            onToggleSafeGrid = viewModel::toggleSafeGrid,
-            onApplyStreamPreset = viewModel::applyStreamPreset,
-            modifier = modifier,
-        )
-
-        StudioTab.STREAM -> StreamPanel(
-            rtmpSettings = uiState.rtmpSettings,
-            broadcastState = broadcastState,
-            probeResult = uiState.probeResult,
-            logs = uiState.logs,
+        StudioTab.SCENES -> ScenesPanel(
+            scenes = uiState.scenes,
+            activeSceneId = uiState.activeSceneId,
+            activeSource = uiState.activeSource,
+            pipLayout = uiState.pipLayout,
+            pipScale = uiState.pipScale,
             networkHealth = networkHealth,
+            recordingState = recordingState,
+            onSwitchScene = viewModel::switchScene,
+            onSaveCurrentToScene = viewModel::saveCurrentToScene,
+            onAddScene = viewModel::addScene,
+            onDuplicateScene = viewModel::duplicateScene,
+            onRenameScene = viewModel::renameScene,
+            onDeleteScene = viewModel::deleteScene,
+            onSetPipLayout = viewModel::setPipLayout,
+            onSetPipScale = viewModel::setPipScale,
+            onQuickSource = { src ->
+                if (src == VideoSourceType.HLS_STREAM) {
+                    viewModel.selectTab(StudioTab.SOURCES)
+                } else {
+                    viewModel.setActiveSource(src)
+                }
+            },
+            onQuickPickVideos = onPickLocalVideos,
+            onQuickScreenCapture = onRequestScreenCapture,
+            playlist = uiState.playlist,
+            onUpdateSceneConfig = viewModel::updateSceneConfig,
+            modifier = modifier,
+        )
+
+        StudioTab.ANALYTICS -> AnalyticsPanel(
+            broadcastState = broadcastState,
+            networkHealth = networkHealth,
+            rtmpSettings = uiState.rtmpSettings,
+            screenCaptureState = screenCaptureState,
+            telemetrySamples = uiState.telemetrySamples,
+            sessionHistory = uiState.sessionHistory,
+            logs = uiState.logs,
+            onNavigateToTab = viewModel::selectTab,
+            onClearLogs = viewModel::clearLogs,
+            onClearHistory = viewModel::clearSessionHistory,
+            modifier = modifier,
+        )
+
+        StudioTab.SETTINGS -> SettingsPanel(
+            searchQuery = uiState.settingsSearchQuery,
+            themeMode = uiState.themeMode,
+            experienceMode = uiState.experienceMode,
+            workspaceDensity = uiState.workspaceDensity,
+            showTooltips = uiState.showTooltips,
+            rtmpSettings = uiState.rtmpSettings,
+            probeResult = uiState.probeResult,
+            networkHealth = networkHealth,
+            outputFormat = uiState.outputFormat,
+            deviceCapabilities = uiState.deviceCapabilities,
             recordingState = recordingState,
             recordings = recordings,
             scheduledState = uiState.scheduledState,
-            onUpdateSettings = viewModel::updateRtmpSettings,
+            onSearchQueryChange = viewModel::updateSettingsSearchQuery,
+            onSetThemeMode = viewModel::setThemeMode,
+            onSetExperienceMode = viewModel::setExperienceMode,
+            onSetWorkspaceDensity = viewModel::setWorkspaceDensity,
+            onSetShowTooltips = viewModel::setShowTooltips,
+            onOpenGuidedSetup = viewModel::openGuidedSetup,
+            onUpdateRtmpSettings = viewModel::updateRtmpSettings,
             onApplyFacebookPreset = viewModel::applyFacebookRtmpsPreset,
             onTestConnection = viewModel::testRtmpConnection,
-            onClearLogs = viewModel::clearLogs,
+            onSetOutputResolution = viewModel::setOutputResolution,
+            onSetOutputFps = viewModel::setOutputFps,
+            onSetVideoCodec = viewModel::setVideoCodec,
+            onSetBitrateMode = viewModel::setBitrateMode,
+            onSetPreferHardwareEncoder = viewModel::setPreferHardwareEncoder,
+            onSetAdaptiveBitrateEnabled = viewModel::setAdaptiveBitrateEnabled,
+            onApplyRecommended = viewModel::applyRecommendedSettings,
             onToggleRecording = viewModel::toggleRecording,
             onPlayRecording = onPlayRecording,
             onShareRecording = onShareRecording,
             onDeleteRecording = viewModel::deleteRecording,
             onScheduleStream = viewModel::scheduleStream,
             onCancelSchedule = viewModel::cancelSchedule,
-            screenCaptureState = screenCaptureState,
             modifier = modifier,
         )
     }
@@ -942,8 +1046,9 @@ private fun StudioBottomBar(
     activeTab: StudioTab,
     onSelectTab: (StudioTab) -> Unit,
 ) {
+    val p = StudioTheme.palette
     NavigationBar(
-        containerColor = ConsoleSurface,
+        containerColor = p.surface,
         tonalElevation = 0.dp,
         modifier = Modifier.navigationBarsPadding(),
     ) {
@@ -956,21 +1061,24 @@ private fun StudioBottomBar(
                     Icon(
                         imageVector = tabIcon(tab, selected),
                         contentDescription = tab.label,
+                        modifier = Modifier.size(21.dp),
                     )
                 },
                 label = {
                     Text(
-                        text = tab.label,
-                        style = MaterialTheme.typography.labelSmall,
+                        text = tab.shortLabel,
+                        fontSize = 10.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
+                        overflow = TextOverflow.Clip,
                     )
                 },
                 colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = SignalCyan,
-                    selectedTextColor = SignalCyan,
-                    indicatorColor = SignalCyanDim,
-                    unselectedIconColor = StudioTextSecondary,
-                    unselectedTextColor = StudioTextSecondary,
+                    selectedIconColor = p.accent,
+                    selectedTextColor = p.accent,
+                    indicatorColor = p.accentDim,
+                    unselectedIconColor = p.textSecondary,
+                    unselectedTextColor = p.textSecondary,
                 ),
                 modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
             )
@@ -983,7 +1091,8 @@ private fun StudioNavRail(
     activeTab: StudioTab,
     onSelectTab: (StudioTab) -> Unit,
 ) {
-    NavigationRail(containerColor = ConsoleSurface) {
+    val p = StudioTheme.palette
+    NavigationRail(containerColor = p.surface) {
         Spacer(modifier = Modifier.height(12.dp))
         StudioTab.entries.forEach { tab ->
             val selected = tab == activeTab
@@ -998,28 +1107,31 @@ private fun StudioNavRail(
                 },
                 label = {
                     Text(
-                        text = tab.label,
+                        text = tab.shortLabel,
                         style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
                     )
                 },
                 colors = NavigationRailItemDefaults.colors(
-                    selectedIconColor = SignalCyan,
-                    selectedTextColor = SignalCyan,
-                    indicatorColor = SignalCyanDim,
-                    unselectedIconColor = StudioTextSecondary,
-                    unselectedTextColor = StudioTextSecondary,
+                    selectedIconColor = p.accent,
+                    selectedTextColor = p.accent,
+                    indicatorColor = p.accentDim,
+                    unselectedIconColor = p.textSecondary,
+                    unselectedTextColor = p.textSecondary,
                 ),
+                modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}"),
             )
         }
     }
 }
 
 private fun tabIcon(tab: StudioTab, selected: Boolean): ImageVector = when (tab) {
-    StudioTab.SCENES -> if (selected) Icons.Rounded.Dashboard else Icons.Outlined.Dashboard
+    StudioTab.DASHBOARD -> if (selected) Icons.Rounded.Dashboard else Icons.Outlined.Dashboard
+    StudioTab.STUDIO -> if (selected) Icons.Rounded.Tune else Icons.Outlined.Tune
     StudioTab.SOURCES -> if (selected) Icons.Rounded.Videocam else Icons.Outlined.Videocam
-    StudioTab.GRAPHICS -> if (selected) Icons.Rounded.AutoAwesomeMosaic else Icons.Outlined.AutoAwesomeMosaic
-    StudioTab.AUDIO -> if (selected) Icons.Rounded.GraphicEq else Icons.Outlined.GraphicEq
-    StudioTab.STREAM -> if (selected) Icons.Rounded.Cast else Icons.Outlined.Cast
+    StudioTab.SCENES -> if (selected) Icons.Rounded.Layers else Icons.Outlined.Layers
+    StudioTab.ANALYTICS -> if (selected) Icons.Rounded.Analytics else Icons.Outlined.Analytics
+    StudioTab.SETTINGS -> if (selected) Icons.Rounded.Settings else Icons.Outlined.Settings
 }
 
 private fun formatUptime(totalSec: Long): String {

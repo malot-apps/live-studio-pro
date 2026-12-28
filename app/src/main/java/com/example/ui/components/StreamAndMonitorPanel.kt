@@ -58,9 +58,13 @@ import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
 import com.example.model.ConnectionProbeResult
 import com.example.model.ConnectionStage
+import com.example.model.DeviceEncoderCapabilities
+import com.example.model.EncoderBitrateMode
 import com.example.model.LogLevel
 import com.example.model.MediaStage
 import com.example.model.NetworkHealth
+import com.example.model.OutputFormat
+import com.example.model.OutputResolution
 import com.example.model.ProbeStatus
 import com.example.model.PublishStage
 import com.example.model.RecordedVideoItem
@@ -70,11 +74,13 @@ import com.example.model.ScheduleAction
 import com.example.model.ScheduledStreamState
 import com.example.model.ScreenCaptureState
 import com.example.model.ScreenCaptureStatus
+import com.example.model.VideoCodec
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurfaceHigh
 import com.example.ui.theme.ConsoleSurfaceHighest
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.SignalAmber
+import com.example.ui.theme.SignalAmberDim
 import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.SignalEmerald
 import com.example.ui.theme.SignalEmeraldDim
@@ -106,6 +112,14 @@ fun StreamPanel(
     onScheduleStream: (Int, ScheduleAction, String) -> Unit = { _, _, _ -> },
     onCancelSchedule: () -> Unit = {},
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
+    deviceCapabilities: DeviceEncoderCapabilities = DeviceEncoderCapabilities(),
+    onSetOutputResolution: (OutputResolution) -> Unit = {},
+    onSetOutputFps: (Int) -> Unit = {},
+    onSetVideoCodec: (VideoCodec) -> Unit = {},
+    onSetBitrateMode: (EncoderBitrateMode) -> Unit = {},
+    onSetPreferHardwareEncoder: (Boolean) -> Unit = {},
+    onSetAdaptiveBitrateEnabled: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showStreamKey by remember { mutableStateOf(false) }
@@ -312,6 +326,22 @@ fun StreamPanel(
             }
         }
 
+        // Pro Output Quality & Hardware Encoder Controls
+        item {
+            ProOutputEncoderCard(
+                rtmpSettings = rtmpSettings,
+                outputFormat = outputFormat,
+                deviceCapabilities = deviceCapabilities,
+                onSetOutputResolution = onSetOutputResolution,
+                onSetOutputFps = onSetOutputFps,
+                onSetVideoCodec = onSetVideoCodec,
+                onSetBitrateMode = onSetBitrateMode,
+                onSetPreferHardwareEncoder = onSetPreferHardwareEncoder,
+                onSetAdaptiveBitrateEnabled = onSetAdaptiveBitrateEnabled,
+                onUpdateSettings = onUpdateSettings,
+            )
+        }
+
         // Local MP4 Recording (MediaMuxer)
         item {
             RecordingCard(
@@ -397,14 +427,92 @@ fun StreamPanel(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TelemetryTile("BITRATE", if (live != null) "${live.bitrateKbps} kbps" else "—", Modifier.weight(1f))
-                        TelemetryTile("FPS", if (live != null) String.format(Locale.US, "%.1f", live.actualFps) else "—", Modifier.weight(1f))
+                        TelemetryTile(
+                            label = "FPS",
+                            value = if (live != null) "${String.format(Locale.US, "%.1f", live.actualFps)}/${live.targetFps}" else "—",
+                            modifier = Modifier.weight(1f),
+                        )
                         TelemetryTile("DROPPED", "${diag?.droppedFrames ?: 0}", Modifier.weight(1f))
+                    }
+
+                    // Pro Output Resolution / Source Authenticity / Codec / ABR Row
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        val encDims = if (diag != null && diag.outputWidth > 0 && diag.outputHeight > 0) {
+                            "${diag.outputWidth}×${diag.outputHeight}"
+                        } else {
+                            val t = rtmpSettings.outputResolution.resolveDimensions(outputFormat)
+                            "${t.width}×${t.height} (tgt)"
+                        }
+                        val srcDims = if (diag != null && diag.sourceWidth > 0 && diag.sourceHeight > 0) {
+                            "${diag.sourceWidth}×${diag.sourceHeight}"
+                        } else {
+                            "—"
+                        }
+                        val codecText = if (diag != null && diag.outputCodec.isNotBlank()) {
+                            "${diag.outputCodec} ${if (diag.isHardwareEncoder) "HW" else "SW"}"
+                        } else {
+                            rtmpSettings.videoCodec.shortLabel
+                        }
+                        TelemetryTile(
+                            label = "ENCODED",
+                            value = encDims,
+                            modifier = Modifier.weight(1f),
+                            valueColor = when {
+                                diag?.isGenuine4K == true -> SignalEmerald
+                                diag?.isUpscaled == true -> SignalAmber
+                                else -> StudioTextPrimary
+                            },
+                        )
+                        TelemetryTile("SOURCE", srcDims, Modifier.weight(1f))
+                        TelemetryTile("CODEC", codecText, Modifier.weight(1f))
+                    }
+
+                    if (diag != null && (diag.isUpscaled || diag.isGenuine4K)) {
+                        Surface(
+                            color = if (diag.isGenuine4K) SignalEmeraldDim else SignalAmberDim,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, if (diag.isGenuine4K) SignalEmerald else SignalAmber),
+                            modifier = Modifier.testTag("resolution_authenticity_banner"),
+                        ) {
+                            Text(
+                                text = if (diag.isGenuine4K) {
+                                    "Genuine 4K verified: source (${diag.sourceWidth}×${diag.sourceHeight}) feeds native ${diag.outputWidth}×${diag.outputHeight} encoder."
+                                } else {
+                                    "Upscaled output warning: source (${diag.sourceWidth}×${diag.sourceHeight}) is smaller than encoded ${diag.outputWidth}×${diag.outputHeight}. Not genuine ${rtmpSettings.outputResolution.shortLabel}."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (diag.isGenuine4K) SignalEmerald else SignalAmber,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        val abrText = if (diag != null && diag.effectiveAbrBitrateKbps > 0) {
+                            "${diag.effectiveAbrBitrateKbps}/${diag.targetBitrateKbps}k"
+                        } else {
+                            "${rtmpSettings.videoBitrateKbps}k"
+                        }
+                        val healthVal = diag?.connectionHealthLabel?.ifBlank { "IDLE" } ?: "IDLE"
+                        val healthCol = when (healthVal) {
+                            "GOOD" -> SignalEmerald
+                            "LIMITED" -> SignalCyan
+                            "CONGESTED" -> SignalAmber
+                            "CRITICAL", "STALLED" -> TallyLive
+                            else -> StudioTextSecondary
+                        }
+                        TelemetryTile("ABR / TGT", abrText, Modifier.weight(1f))
+                        TelemetryTile("A/V DRIFT", "${diag?.avSyncDriftMs ?: 0} ms", Modifier.weight(1f))
+                        TelemetryTile("HEALTH", healthVal, Modifier.weight(1f), valueColor = healthCol)
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TelemetryTile("CAPTURED", "${(diag?.screenFramesCaptured ?: 0) + (diag?.cameraFramesCaptured ?: 0)}", Modifier.weight(1f))
-                        TelemetryTile("ENCODED", "${diag?.encodedFrames ?: 0}", Modifier.weight(1f))
-                        TelemetryTile("QUEUED", "${diag?.framesQueuedToEncoder ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("ENCODED F", "${diag?.encodedFrames ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("LATENCY", "${diag?.sendLatencyMs ?: 0} ms", Modifier.weight(1f))
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -421,7 +529,7 @@ fun StreamPanel(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TelemetryTile(
-                            label = "AVC HDR",
+                            label = if (diag?.outputCodec?.contains("265") == true) "HEVC HDR" else "AVC HDR",
                             value = when {
                                 diag?.avcSeqHeaderSent == true -> "SENT"
                                 diag != null -> "WAIT"
@@ -513,9 +621,16 @@ fun StreamPanel(
                                 color = TallyLive,
                             )
                         }
+                        if (diag.facebookVideoCaptureStatus.isNotBlank() && diag.facebookVideoCaptureStatus != "idle") {
+                            Text(
+                                text = "FB Video-Only: ${diag.facebookVideoCaptureStatus} — ${diag.facebookVideoCaptureDetail}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (diag.facebookVideoCaptureStatus == "capturing") SignalEmerald else SignalAmber,
+                            )
+                        }
                         if (diag.spsSizeBytes > 0 || diag.ppsSizeBytes > 0) {
                             Text(
-                                text = "H.264 Config: SPS=${diag.spsSizeBytes}B, PPS=${diag.ppsSizeBytes}B, ${diag.avcProfileLevel} • Skipped=${diag.skippedEmptyTags}",
+                                text = "${diag.outputCodec} Config: SPS=${diag.spsSizeBytes}B, PPS=${diag.ppsSizeBytes}B, ${diag.avcProfileLevel} • Skipped=${diag.skippedEmptyTags}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = SignalEmerald,
                             )

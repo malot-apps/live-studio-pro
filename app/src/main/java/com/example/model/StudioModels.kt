@@ -45,6 +45,169 @@ enum class OutputFormat(
     }
 }
 
+@Immutable
+data class VideoDimensions(
+    val width: Int,
+    val height: Int,
+) {
+    val label: String get() = "${width}×${height}"
+    val isEven: Boolean get() = width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0
+    val pixelCount: Long get() = width.toLong() * height.toLong()
+}
+
+/**
+ * Output resolution tiers. Always resolves to exact even dimensions matching [OutputFormat].
+ */
+enum class OutputResolution(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val shortEdgePx: Int,
+    val isUhd4K: Boolean = false,
+) {
+    P360("360p", "360p SD", "360p", 360),
+    P480("480p", "480p SD", "480p", 480),
+    P720("720p", "720p HD", "720p", 720),
+    P1080("1080p", "1080p Full HD", "1080p", 1080),
+    P1440("1440p", "1440p QHD", "1440p", 1440),
+    P2160("2160p", "2160p 4K UHD", "4K", 2160, isUhd4K = true);
+
+    fun resolveDimensions(format: OutputFormat): VideoDimensions = when (format) {
+        OutputFormat.LANDSCAPE_16_9 -> {
+            val w = when (this) {
+                P360 -> 640
+                P480 -> 854
+                P720 -> 1280
+                P1080 -> 1920
+                P1440 -> 2560
+                P2160 -> 3840
+            }
+            VideoDimensions(w, shortEdgePx)
+        }
+        OutputFormat.PORTRAIT_9_16 -> {
+            val h = when (this) {
+                P360 -> 640
+                P480 -> 854
+                P720 -> 1280
+                P1080 -> 1920
+                P1440 -> 2560
+                P2160 -> 3840
+            }
+            VideoDimensions(shortEdgePx, h)
+        }
+        OutputFormat.SQUARE_1_1 -> VideoDimensions(shortEdgePx, shortEdgePx)
+    }
+
+    companion object {
+        val SUPPORTED_FPS_OPTIONS = listOf(24, 25, 30, 50, 60)
+
+        fun fromId(id: String?): OutputResolution = entries.firstOrNull { it.id == id } ?: P720
+    }
+}
+
+enum class VideoCodec(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val mimeType: String,
+    val fourCc: String,
+    val facebookLiveCompatible: Boolean,
+) {
+    H264(
+        id = "h264",
+        label = "H.264 (AVC)",
+        shortLabel = "H.264",
+        mimeType = "video/avc",
+        fourCc = "avc1",
+        facebookLiveCompatible = true,
+    ),
+    H265(
+        id = "h265",
+        label = "H.265 (HEVC)",
+        shortLabel = "H.265",
+        mimeType = "video/hevc",
+        fourCc = "hvc1",
+        facebookLiveCompatible = false,
+    );
+
+    companion object {
+        fun fromId(id: String?): VideoCodec = entries.firstOrNull { it.id == id } ?: H264
+    }
+}
+
+enum class EncoderBitrateMode(val id: String, val label: String, val description: String) {
+    CBR("cbr", "CBR", "Constant bitrate — recommended for RTMP live stability"),
+    VBR("vbr", "VBR", "Variable bitrate — better quality per bit on strong links");
+
+    companion object {
+        fun fromId(id: String?): EncoderBitrateMode = entries.firstOrNull { it.id == id } ?: CBR
+    }
+}
+
+enum class EncoderPreference(val id: String, val label: String) {
+    HARDWARE_PREFERRED("hw_pref", "HW Preferred"),
+    HARDWARE_ONLY("hw_only", "HW Only");
+
+    companion object {
+        fun fromId(id: String?): EncoderPreference = entries.firstOrNull { it.id == id } ?: HARDWARE_PREFERRED
+    }
+}
+
+@Immutable
+data class ResolutionCapability(
+    val resolution: OutputResolution,
+    val dimensions: VideoDimensions,
+    val supported: Boolean,
+    val hardwareBacked: Boolean,
+    val supportedFps: List<Int>,
+    val maxBitrateKbps: Int,
+    val encoderName: String = "",
+    val reason: String = "",
+)
+
+@Immutable
+data class ResolutionAuthenticity(
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val targetWidth: Int,
+    val targetHeight: Int,
+    val isUpscaled: Boolean,
+    val isGenuine4K: Boolean,
+    val warning: String = "",
+)
+
+@Immutable
+data class DeviceEncoderCapabilities(
+    val totalMemoryMb: Long = 0L,
+    val availableMemoryMb: Long = 0L,
+    val isLowMemoryDevice: Boolean = false,
+    val h264Available: Boolean = false,
+    val h264Hardware: Boolean = false,
+    val h264EncoderName: String = "",
+    val h265Available: Boolean = false,
+    val h265Hardware: Boolean = false,
+    val h265EncoderName: String = "",
+    val cbrSupported: Boolean = true,
+    val format: OutputFormat = OutputFormat.LANDSCAPE_16_9,
+    val codec: VideoCodec = VideoCodec.H264,
+    val resolutionCapabilities: List<ResolutionCapability> = emptyList(),
+    val summaryNote: String = "",
+) {
+    fun capabilityFor(resolution: OutputResolution): ResolutionCapability? =
+        resolutionCapabilities.firstOrNull { it.resolution == resolution }
+
+    fun isSupported(resolution: OutputResolution, fps: Int): Boolean {
+        val cap = capabilityFor(resolution) ?: return false
+        return cap.supported && fps in cap.supportedFps
+    }
+
+    val supportsGenuine4K: Boolean
+        get() = capabilityFor(OutputResolution.P2160)?.let { it.supported && it.hardwareBacked } == true
+
+    val maxSupportedResolution: OutputResolution
+        get() = resolutionCapabilities.lastOrNull { it.supported }?.resolution ?: OutputResolution.P720
+}
+
 enum class VideoSourceType(val id: String, val label: String, val shortLabel: String) {
     NONE("none", "Standby Backdrop", "Standby"),
     SCREEN_CAPTURE("screen", "Screen / App Capture", "Screen"),
@@ -81,7 +244,32 @@ enum class StreamPreset(
     val audioBitrateKbps: Int,
     val keyframeIntervalSec: Int,
     val description: String,
+    val resolution: OutputResolution = OutputResolution.P720,
 ) {
+    LOW_360P24(
+        id = "low_360p24",
+        label = "360p24 Ultra-Low",
+        shortLabel = "360p24",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 800,
+        fps = 24,
+        audioBitrateKbps = 64,
+        keyframeIntervalSec = 2,
+        description = "640×360 • 24fps • 0.8 Mbps • GOP 2s",
+        resolution = OutputResolution.P360,
+    ),
+    MOBILE_480P30(
+        id = "mobile_480p30",
+        label = "480p30 Mobile",
+        shortLabel = "480p30",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 1200,
+        fps = 30,
+        audioBitrateKbps = 96,
+        keyframeIntervalSec = 2,
+        description = "854×480 • 30fps • 1.2 Mbps • GOP 2s",
+        resolution = OutputResolution.P480,
+    ),
     FB_720P30_BALANCED(
         id = "fb_720p30_balanced",
         label = "FB 720p30 Balanced",
@@ -92,6 +280,7 @@ enum class StreamPreset(
         audioBitrateKbps = 128,
         keyframeIntervalSec = 2,
         description = "1280×720 • 30fps • 2.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
     ),
     FB_720P30_HIGH(
         id = "fb_720p30_high",
@@ -103,6 +292,19 @@ enum class StreamPreset(
         audioBitrateKbps = 128,
         keyframeIntervalSec = 2,
         description = "1280×720 • 30fps • 4.0 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
+    ),
+    PRO_720P25(
+        id = "pro_720p25",
+        label = "720p25 Broadcast",
+        shortLabel = "720p25",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 3000,
+        fps = 25,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "1280×720 • 25fps • 3.0 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
     ),
     FB_720P60_SMOOTH(
         id = "fb_720p60_smooth",
@@ -114,6 +316,67 @@ enum class StreamPreset(
         audioBitrateKbps = 128,
         keyframeIntervalSec = 2,
         description = "1280×720 • 60fps • 4.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
+    ),
+    PRO_1080P30(
+        id = "pro_1080p30",
+        label = "1080p30 Full HD",
+        shortLabel = "1080p30",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 4500,
+        fps = 30,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "1920×1080 • 30fps • 4.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P1080,
+    ),
+    PRO_1080P50(
+        id = "pro_1080p50",
+        label = "1080p50 Broadcast",
+        shortLabel = "1080p50",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 6000,
+        fps = 50,
+        audioBitrateKbps = 160,
+        keyframeIntervalSec = 2,
+        description = "1920×1080 • 50fps • 6.0 Mbps • GOP 2s",
+        resolution = OutputResolution.P1080,
+    ),
+    PRO_1080P60(
+        id = "pro_1080p60",
+        label = "1080p60 Pro",
+        shortLabel = "1080p60",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 6500,
+        fps = 60,
+        audioBitrateKbps = 160,
+        keyframeIntervalSec = 2,
+        description = "1920×1080 • 60fps • 6.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P1080,
+    ),
+    PRO_1440P30(
+        id = "pro_1440p30",
+        label = "1440p30 QHD",
+        shortLabel = "1440p30",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 9000,
+        fps = 30,
+        audioBitrateKbps = 160,
+        keyframeIntervalSec = 2,
+        description = "2560×1440 • 30fps • 9.0 Mbps • GOP 2s",
+        resolution = OutputResolution.P1440,
+    ),
+    PRO_2160P30(
+        id = "pro_2160p30",
+        label = "2160p30 4K UHD",
+        shortLabel = "4K30",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 16000,
+        fps = 30,
+        audioBitrateKbps = 192,
+        keyframeIntervalSec = 2,
+        description = "3840×2160 • 30fps • 16.0 Mbps • HW req.",
+        resolution = OutputResolution.P2160,
     ),
     FB_VERTICAL_30(
         id = "fb_vertical_30",
@@ -125,6 +388,7 @@ enum class StreamPreset(
         audioBitrateKbps = 128,
         keyframeIntervalSec = 2,
         description = "720×1280 • 30fps • 2.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
     ),
     FB_LOW_BW(
         id = "fb_low_bw",
@@ -136,6 +400,7 @@ enum class StreamPreset(
         audioBitrateKbps = 96,
         keyframeIntervalSec = 2,
         description = "1280×720 • 24fps • 1.5 Mbps • GOP 2s",
+        resolution = OutputResolution.P720,
     ),
 }
 
@@ -389,6 +654,13 @@ data class RtmpSettings(
     val keyframeIntervalSec: Int = 2,
     val audioEnabled: Boolean = true,
     val autoReconnect: Boolean = true,
+    val outputResolution: OutputResolution = OutputResolution.P720,
+    val videoCodec: VideoCodec = VideoCodec.H264,
+    val bitrateMode: EncoderBitrateMode = EncoderBitrateMode.CBR,
+    val preferHardwareEncoder: Boolean = true,
+    val adaptiveBitrateEnabled: Boolean = true,
+    val minBitrateKbps: Int = 600,
+    val maxBitrateKbps: Int = 25_000,
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() &&
@@ -396,7 +668,19 @@ data class RtmpSettings(
                 serverUrl.startsWith("rtmps://", ignoreCase = true)) &&
             streamKey.isNotBlank()
 
+    val isFacebookEndpoint: Boolean
+        get() = serverUrl.contains("facebook.com", ignoreCase = true) ||
+            serverUrl.contains("fbcdn.net", ignoreCase = true)
+
     fun safeKeyframeIntervalSec(): Int = keyframeIntervalSec.coerceIn(1, 4)
+
+    fun safeFps(): Int = when (fps) {
+        24, 25, 30, 50, 60 -> fps
+        else -> fps.coerceIn(15, 60)
+    }
+
+    fun encoderPreference(): EncoderPreference =
+        if (preferHardwareEncoder) EncoderPreference.HARDWARE_PREFERRED else EncoderPreference.HARDWARE_ONLY
 
     companion object {
         const val DEFAULT_FACEBOOK_RTMP_URL = "rtmps://live-api-s.facebook.com:443/rtmp/"
@@ -472,6 +756,22 @@ data class BroadcastDiagnostics(
     val screenCaptureStatus: String = "idle",
     val screenBlackFrames: Int = 0,
     val audioCaptureStatus: String = "",
+    val outputWidth: Int = 0,
+    val outputHeight: Int = 0,
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0,
+    val isUpscaled: Boolean = false,
+    val isGenuine4K: Boolean = false,
+    val outputCodec: String = "H.264",
+    val isHardwareEncoder: Boolean = false,
+    val targetFps: Int = 30,
+    val targetBitrateKbps: Int = 0,
+    val effectiveAbrBitrateKbps: Int = 0,
+    val avSyncDriftMs: Long = 0L,
+    val sendLatencyMs: Long = 0L,
+    val connectionHealthLabel: String = "IDLE",
+    val facebookVideoCaptureStatus: String = "idle",
+    val facebookVideoCaptureDetail: String = "",
 ) {
     /**
      * Explains concretely why Facebook Live Producer may show no video.
@@ -483,8 +783,14 @@ data class BroadcastDiagnostics(
             "Facebook rejected publish command. Verify Stream Key is active and not expired."
         mediaStage == MediaStage.STALLED ->
             "No video packets transmitted in >5s. Network stalled or source stopped producing frames."
-        activeSourceMode == "fb_embed" ->
-            "Facebook Embed is Preview-Only. Switch to Live Input (Screen Capture) and grant consent to transmit permitted video."
+        activeSourceMode == "fb_embed" && facebookVideoCaptureStatus == "drm_protected" ->
+            "DRM-protected Facebook video detected ($facebookVideoCaptureDetail). Protected streams cannot be captured or bypassed."
+        activeSourceMode == "fb_embed" && (facebookVideoCaptureStatus == "unsupported" || facebookVideoCaptureStatus == "error") ->
+            "Facebook video-only capture failed ($facebookVideoCaptureDetail). No silent full-screen fallback is performed."
+        activeSourceMode == "fb_embed" && facebookVideoCaptureStatus == "no_video" ->
+            "No <video> player element found inside the Facebook WebView. Open a public video page or sign in."
+        activeSourceMode == "fb_embed" && facebookVideoCaptureStatus != "capturing" ->
+            "Facebook Embed is Preview-Only. Switch to Video Only or Live Input (Screen Capture) and grant consent to transmit permitted video."
         screenCaptureStatus == "protected" ->
             "Protected/DRM surface or blank screen (FLAG_SECURE) detected ($screenBlackFrames black frames). Android blocks capture of protected video."
         screenCaptureStatus == "denied" ->
@@ -500,15 +806,19 @@ data class BroadcastDiagnostics(
         activeSourceMode == "screen" && screenFramesCaptured == 0L ->
             "0 MediaProjection frames captured. Confirm Screen Capture permission and display video."
         encodedFrames == 0L ->
-            "H.264 encoder produced 0 output frames. Check codec compatibility & buffer errors."
+            "$outputCodec encoder produced 0 output frames. Check codec compatibility & buffer errors."
         !avcSeqHeaderSent ->
-            "Waiting for H.264 SPS/PPS AVC Sequence Header before Facebook can decode."
+            if (outputCodec.contains("264")) {
+                "Waiting for H.264 SPS/PPS AVC Sequence Header before destination can decode."
+            } else {
+                "Waiting for $outputCodec VPS/SPS/PPS Sequence Header before destination can decode."
+            }
         keyframesSent == 0L ->
-            "AVC header sent, but 0 IDR keyframes sent yet (GOP=${keyframeIntervalSec}s)."
+            "Sequence header sent, but 0 IDR keyframes sent yet (GOP=${keyframeIntervalSec}s)."
         videoPacketsSent > 0L && audioPacketsSent == 0L ->
             "Video is transmitting (${videoPacketsSent} pkts), but audio track is silent/disabled."
         else ->
-            "Pipeline healthy: SPS/PPS + ${keyframesSent} IDR + ${videoPacketsSent} video pkts sent."
+            "Pipeline healthy: $outputCodec ${outputWidth}×${outputHeight} + ${keyframesSent} IDR + ${videoPacketsSent} video pkts sent."
     }
 }
 
@@ -562,6 +872,19 @@ sealed interface BroadcastState {
         val aacSeqHeaderSent: Boolean = false,
         val pingsAnswered: Long = 0L,
         val encoderInfo: String = "",
+        val outputWidth: Int = 0,
+        val outputHeight: Int = 0,
+        val sourceWidth: Int = 0,
+        val sourceHeight: Int = 0,
+        val isUpscaled: Boolean = false,
+        val isGenuine4K: Boolean = false,
+        val targetFps: Int = 30,
+        val targetBitrateKbps: Int = 0,
+        val effectiveAbrBitrateKbps: Int = 0,
+        val videoCodecLabel: String = "H.264",
+        val isHardwareEncoder: Boolean = false,
+        val avSyncDriftMs: Long = 0L,
+        val connectionHealthLabel: String = "GOOD",
         val diagnostics: BroadcastDiagnostics = BroadcastDiagnostics(
             connectionStage = ConnectionStage.CONNECTED,
             publishStage = PublishStage.PUBLISH_START,
@@ -598,19 +921,150 @@ data class ConnectionProbeResult(
     val details: String = "",
 )
 
-enum class StudioTab(val label: String) {
-    SCENES("Scenes"),
-    SOURCES("Sources"),
-    GRAPHICS("Graphics"),
-    AUDIO("Audio"),
-    STREAM("Stream"),
+enum class StudioTab(val label: String, val shortLabel: String) {
+    DASHBOARD("Dashboard", "Home"),
+    STUDIO("Studio", "Studio"),
+    SOURCES("Sources", "Sources"),
+    SCENES("Scenes", "Scenes"),
+    ANALYTICS("Analytics", "Stats"),
+    SETTINGS("Settings", "Settings"),
 }
+
+enum class StudioSubTab(val id: String, val label: String) {
+    MIXER("mixer", "Audio & Format"),
+    GRAPHICS("graphics", "Overlays"),
+    OUTPUT("output", "Encoder"),
+}
+
+enum class AppThemeMode(val id: String, val label: String) {
+    DARK("dark", "Dark"),
+    LIGHT("light", "Light"),
+    SYSTEM("system", "System");
+
+    companion object {
+        fun fromId(id: String?): AppThemeMode = entries.firstOrNull { it.id == id } ?: DARK
+    }
+}
+
+enum class ExperienceMode(val id: String, val label: String, val description: String) {
+    BEGINNER("beginner", "Beginner", "Simplified essentials with guided checklists & tooltips"),
+    ADVANCED("advanced", "Advanced", "Full encoder, GOP, CBR/VBR, ABR, crop & diagnostic controls");
+
+    companion object {
+        fun fromId(id: String?): ExperienceMode = entries.firstOrNull { it.id == id } ?: BEGINNER
+    }
+}
+
+enum class WorkspaceDensity(val id: String, val label: String, val previewWeight: Float) {
+    COMPACT("compact", "Compact", 0.32f),
+    BALANCED("balanced", "Balanced", 0.40f),
+    EXPANDED("expanded", "Large Stage", 0.50f);
+
+    companion object {
+        fun fromId(id: String?): WorkspaceDensity = entries.firstOrNull { it.id == id } ?: BALANCED
+    }
+}
+
+@Immutable
+data class TelemetrySample(
+    val timestampMs: Long,
+    val bitrateKbps: Int,
+    val fps: Float,
+    val droppedFrames: Long,
+)
+
+@Immutable
+data class StreamSessionRecord(
+    val id: String,
+    val startedAtMs: Long,
+    val durationSec: Long,
+    val endpointHost: String,
+    val resolutionLabel: String,
+    val fps: Int,
+    val codecLabel: String,
+    val avgBitrateKbps: Int,
+    val totalBytesSent: Long,
+    val droppedFrames: Long,
+    val status: String,
+    val errorSummary: String = "",
+)
+
+@Immutable
+data class RecommendedSettings(
+    val resolution: OutputResolution,
+    val fps: Int,
+    val bitrateKbps: Int,
+    val codec: VideoCodec,
+    val keyframeIntervalSec: Int,
+    val rationale: String,
+    val confidenceLabel: String,
+)
+
+@Immutable
+data class RecoveryAdvice(
+    val severity: LogLevel,
+    val title: String,
+    val explanation: String,
+    val actionLabel: String,
+    val targetTab: StudioTab? = null,
+)
+
+@Immutable
+data class SettingsSearchItem(
+    val id: String,
+    val title: String,
+    val category: String,
+    val keywords: List<String>,
+    val advancedOnly: Boolean = false,
+)
 
 enum class FacebookInputType { EMPTY, LIVE_URL, IFRAME_EMBED, INVALID }
 
 enum class FacebookCaptureMode(val id: String, val label: String) {
     PREVIEW_ONLY("preview", "Preview Only"),
+    VIDEO_ONLY_WEBVIEW("video_only", "Video Only"),
     LIVE_SCREEN_CAPTURE("live_capture", "Live Input"),
+}
+
+enum class FacebookVideoCaptureStatus(val id: String, val label: String) {
+    IDLE("idle", "Idle"),
+    LOADING("loading", "Loading Page"),
+    LOCATING_PLAYER("locating", "Locating Player"),
+    CAPTURING("capturing", "Video-Only Live"),
+    PAUSED("paused", "Player Paused"),
+    NO_VIDEO_FOUND("no_video", "No Video Found"),
+    DRM_PROTECTED("drm_protected", "DRM Protected"),
+    UNSUPPORTED("unsupported", "Unsupported"),
+    ERROR("error", "Capture Error"),
+}
+
+@Immutable
+data class FacebookVideoCaptureState(
+    val status: FacebookVideoCaptureStatus = FacebookVideoCaptureStatus.IDLE,
+    val isEnabled: Boolean = false,
+    val framesCaptured: Long = 0L,
+    val blackFramesDetected: Int = 0,
+    val captureErrors: Long = 0L,
+    val playerRectWidthPx: Int = 0,
+    val playerRectHeightPx: Int = 0,
+    val sourceVideoWidth: Int = 0,
+    val sourceVideoHeight: Int = 0,
+    val isCrossOriginIframe: Boolean = false,
+    val isMuted: Boolean = false,
+    val isPaused: Boolean = false,
+    val drmSignalDetected: Boolean = false,
+    val methodLabel: String = "PixelCopy (Player Crop)",
+    val statusDetail: String = "Isolated WebView player crop inactive",
+    val lastError: String = "",
+) {
+    val isCapturingLive: Boolean
+        get() = status == FacebookVideoCaptureStatus.CAPTURING && framesCaptured > 0L
+
+    val hasError: Boolean
+        get() = status == FacebookVideoCaptureStatus.DRM_PROTECTED ||
+            status == FacebookVideoCaptureStatus.UNSUPPORTED ||
+            status == FacebookVideoCaptureStatus.ERROR ||
+            status == FacebookVideoCaptureStatus.NO_VIDEO_FOUND
 }
 
 enum class CaptureAudioSource(val id: String, val label: String, val description: String) {

@@ -13,22 +13,30 @@ import androidx.lifecycle.viewModelScope
 import com.example.R
 import com.example.broadcast.BackgroundMusicEngine
 import com.example.broadcast.BroadcastForegroundService
+import com.example.broadcast.DeviceCapabilityDetector
 import com.example.broadcast.LiveBroadcastEngine
 import com.example.broadcast.LocalVideoEngine
 import com.example.broadcast.NetworkMonitor
 import com.example.data.StudioPreferencesRepository
+import com.example.model.AppThemeMode
 import com.example.model.AudioMixSettings
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
 import com.example.model.CaptureAudioSource
 import com.example.model.ConnectionProbeResult
+import com.example.model.DeviceEncoderCapabilities
+import com.example.model.EncoderBitrateMode
+import com.example.model.ExperienceMode
 import com.example.model.FacebookCaptureMode
 import com.example.model.FacebookEmbedAnalysis
+import com.example.model.FacebookVideoCaptureState
+import com.example.model.FacebookVideoCaptureStatus
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.LogLevel
 import com.example.model.NetworkHealth
 import com.example.model.OutputFormat
+import com.example.model.OutputResolution
 import com.example.model.PipLayout
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
@@ -41,15 +49,21 @@ import com.example.model.ScheduledStreamState
 import com.example.model.ScreenCaptureState
 import com.example.model.SourceTransform
 import com.example.model.StreamPreset
+import com.example.model.StreamSessionRecord
 import com.example.model.StudioLayer
 import com.example.model.StudioScene
+import com.example.model.StudioSubTab
 import com.example.model.StudioTab
+import com.example.model.TelemetrySample
+import com.example.model.VideoCodec
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
+import com.example.model.WorkspaceDensity
 import com.example.util.FacebookEmbedParser
 import com.example.util.HlsUrlValidator
 import com.example.util.HlsValidationResult
 import com.example.util.PlaylistController
+import com.example.util.StudioAdvisor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -68,7 +82,18 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 data class StudioUiState(
-    val activeTab: StudioTab = StudioTab.SCENES,
+    val activeTab: StudioTab = StudioTab.DASHBOARD,
+    val activeStudioSubTab: StudioSubTab = StudioSubTab.MIXER,
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val experienceMode: ExperienceMode = ExperienceMode.BEGINNER,
+    val workspaceDensity: WorkspaceDensity = WorkspaceDensity.BALANCED,
+    val showTooltips: Boolean = true,
+    val guidedSetupCompleted: Boolean = false,
+    val showGuidedSetupDialog: Boolean = false,
+    val settingsSearchQuery: String = "",
+    val isInitializing: Boolean = true,
+    val sessionHistory: List<StreamSessionRecord> = emptyList(),
+    val telemetrySamples: List<TelemetrySample> = emptyList(),
     val outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
     val activeSource: VideoSourceType = VideoSourceType.NONE,
     val pipLayout: PipLayout = PipLayout.NONE,
@@ -99,6 +124,7 @@ data class StudioUiState(
     val hlsUrlInput: String = "",
     val hlsValidation: HlsValidationResult = HlsValidationResult(isValid = false),
     val scheduledState: ScheduledStreamState = ScheduledStreamState(),
+    val deviceCapabilities: DeviceEncoderCapabilities = DeviceEncoderCapabilities(),
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -120,6 +146,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val screenPreviewBitmap: StateFlow<Bitmap?> = broadcastEngine.screenPreviewBitmap
     val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
     val screenCaptureState: StateFlow<ScreenCaptureState> = broadcastEngine.screenCaptureState
+    val facebookVideoCaptureState: StateFlow<FacebookVideoCaptureState> = broadcastEngine.facebookVideoCaptureState
     val networkHealth: StateFlow<NetworkHealth> = networkMonitor.networkHealth
     val recordingState: StateFlow<RecordingState> = broadcastEngine.recordingState
     val recordings: StateFlow<List<RecordedVideoItem>> = broadcastEngine.recordings
@@ -202,7 +229,80 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.reportScreenCaptureError("Foreground service blocked: $errMsg")
             _uiState.update { it.copy(statusBanner = "Capture service failed: $errMsg") }
         }
-        appendLog(LogLevel.INFO, "Live Studio Pro v2.2 initialized (on-device processing).")
+        appendLog(LogLevel.INFO, "Live Studio Pro v2.5 Command Center initialized.")
+
+        viewModelScope.launch {
+            networkMonitor.networkHealth.collect { health ->
+                broadcastEngine.currentNetworkUpstreamKbps = health.upstreamKbps
+            }
+        }
+
+        // Collect real live telemetry samples & record session history when live broadcasts end
+        viewModelScope.launch {
+            var activeLiveSnapshot: BroadcastState.Live? = null
+            val liveBitrates = mutableListOf<Int>()
+            var lastSampleTs = 0L
+
+            broadcastEngine.broadcastState.collect { st ->
+                when (st) {
+                    is BroadcastState.Live -> {
+                        if (activeLiveSnapshot == null) {
+                            liveBitrates.clear()
+                            _uiState.update { it.copy(telemetrySamples = emptyList()) }
+                        }
+                        activeLiveSnapshot = st
+                        val now = System.currentTimeMillis()
+                        if (now - lastSampleTs >= 1_000L) {
+                            lastSampleTs = now
+                            if (st.bitrateKbps > 0) liveBitrates += st.bitrateKbps
+                            val sample = TelemetrySample(
+                                timestampMs = now,
+                                bitrateKbps = st.bitrateKbps,
+                                fps = st.actualFps,
+                                droppedFrames = st.droppedFrames,
+                            )
+                            _uiState.update { s ->
+                                s.copy(telemetrySamples = (s.telemetrySamples + sample).takeLast(60))
+                            }
+                        }
+                    }
+                    is BroadcastState.Error -> {
+                        val snap = activeLiveSnapshot
+                        if (snap != null) {
+                            recordSession(snap, liveBitrates, "Error", st.summary)
+                            activeLiveSnapshot = null
+                            liveBitrates.clear()
+                        } else {
+                            val rtmp = _uiState.value.rtmpSettings
+                            val rec = StreamSessionRecord(
+                                id = UUID.randomUUID().toString(),
+                                startedAtMs = System.currentTimeMillis(),
+                                durationSec = 0L,
+                                endpointHost = StudioAdvisor.extractSafeEndpointHost(rtmp.serverUrl),
+                                resolutionLabel = rtmp.outputResolution.shortLabel,
+                                fps = rtmp.safeFps(),
+                                codecLabel = rtmp.videoCodec.shortLabel,
+                                avgBitrateKbps = 0,
+                                totalBytesSent = 0L,
+                                droppedFrames = 0L,
+                                status = "Failed",
+                                errorSummary = st.summary,
+                            )
+                            persistNewSession(rec)
+                        }
+                    }
+                    BroadcastState.Idle -> {
+                        val snap = activeLiveSnapshot
+                        if (snap != null) {
+                            recordSession(snap, liveBitrates, "Completed", "")
+                            activeLiveSnapshot = null
+                            liveBitrates.clear()
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
 
         viewModelScope.launch {
             val saved = repository.configFlow.first()
@@ -213,10 +313,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val initialFormat = activeScene?.outputFormat ?: saved.outputFormat
             val initialPip = activeScene?.pipLayout ?: PipLayout.NONE
             val initialPipScale = activeScene?.pipScale ?: 0.28f
+            val caps = withContext(Dispatchers.Default) {
+                DeviceCapabilityDetector.detect(getApplication(), initialFormat, saved.rtmpSettings.videoCodec)
+            }
+
+            // Never leave an unsupported persisted 4K/1440p tier active silently
+            val effectiveRtmp = if (caps.capabilityFor(saved.rtmpSettings.outputResolution)?.supported == false) {
+                val safeRes = caps.maxSupportedResolution
+                appendLog(
+                    LogLevel.WARN,
+                    "Previously saved ${saved.rtmpSettings.outputResolution.shortLabel} is unsupported on this device; clamped to ${safeRes.shortLabel}.",
+                )
+                saved.rtmpSettings.copy(outputResolution = safeRes)
+            } else {
+                saved.rtmpSettings
+            }
 
             _uiState.update {
                 it.copy(
-                    rtmpSettings = saved.rtmpSettings,
+                    rtmpSettings = effectiveRtmp,
                     outputFormat = initialFormat,
                     facebookInput = saved.facebookInput,
                     facebookAnalysis = analysis,
@@ -232,6 +347,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     hlsValidation = hlsCheck,
                     playbackEndMode = saved.playbackEndMode,
                     playlist = saved.playlist,
+                    deviceCapabilities = caps,
+                    themeMode = saved.themeMode,
+                    experienceMode = saved.experienceMode,
+                    workspaceDensity = saved.workspaceDensity,
+                    showTooltips = saved.showTooltips,
+                    guidedSetupCompleted = saved.guidedSetupCompleted,
+                    sessionHistory = saved.sessionHistory,
+                    isInitializing = false,
                 )
             }
             broadcastEngine.currentLayers = initialLayers
@@ -242,7 +365,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.setPlaybackEndModeLabel(saved.playbackEndMode.label)
             bgmEngine.setLoop(saved.audioMix.bgmLoop)
             bgmEngine.setVolume(saved.audioMix.bgmVolume, saved.audioMix.masterMuted)
-            appendLog(LogLevel.INFO, "Live Studio Pro v2.1 initialized (on-device processing).")
+            appendLog(LogLevel.INFO, "Encoder capabilities: ${caps.summaryNote}")
             localVideoEngine.setEndMode(saved.playbackEndMode)
             localVideoEngine.setPlaylist(saved.playlist)
             if (saved.playlist.isNotEmpty()) {
@@ -254,8 +377,114 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun recordSession(
+        snap: BroadcastState.Live,
+        bitrates: List<Int>,
+        status: String,
+        errorSummary: String,
+    ) {
+        val avgBitrate = if (bitrates.isNotEmpty()) bitrates.average().toInt() else snap.bitrateKbps
+        val resLabel = if (snap.outputWidth > 0 && snap.outputHeight > 0) {
+            "${snap.outputWidth}×${snap.outputHeight}"
+        } else {
+            _uiState.value.rtmpSettings.outputResolution.shortLabel
+        }
+        val rec = StreamSessionRecord(
+            id = UUID.randomUUID().toString(),
+            startedAtMs = snap.startedAtMs,
+            durationSec = snap.uptimeSec,
+            endpointHost = StudioAdvisor.extractSafeEndpointHost(snap.endpoint),
+            resolutionLabel = resLabel,
+            fps = snap.targetFps,
+            codecLabel = snap.videoCodecLabel,
+            avgBitrateKbps = avgBitrate,
+            totalBytesSent = snap.bytesSent,
+            droppedFrames = snap.droppedFrames,
+            status = status,
+            errorSummary = errorSummary,
+        )
+        persistNewSession(rec)
+    }
+
+    private fun persistNewSession(record: StreamSessionRecord) {
+        val next = (listOf(record) + _uiState.value.sessionHistory).take(50)
+        _uiState.update { it.copy(sessionHistory = next) }
+        viewModelScope.launch { repository.saveSessionHistory(next) }
+    }
+
     fun selectTab(tab: StudioTab) {
         _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun selectStudioSubTab(subTab: StudioSubTab) {
+        _uiState.update { it.copy(activeStudioSubTab = subTab) }
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        _uiState.update { it.copy(themeMode = mode) }
+        viewModelScope.launch { repository.saveThemeMode(mode) }
+        appendLog(LogLevel.INFO, "Appearance set to ${mode.label} theme.")
+    }
+
+    fun setExperienceMode(mode: ExperienceMode) {
+        _uiState.update { it.copy(experienceMode = mode) }
+        viewModelScope.launch { repository.saveExperienceMode(mode) }
+        appendLog(LogLevel.INFO, "Workspace mode set to ${mode.label}.")
+    }
+
+    fun setWorkspaceDensity(density: WorkspaceDensity) {
+        _uiState.update { it.copy(workspaceDensity = density) }
+        viewModelScope.launch { repository.saveWorkspaceDensity(density) }
+    }
+
+    fun setShowTooltips(show: Boolean) {
+        _uiState.update { it.copy(showTooltips = show) }
+        viewModelScope.launch { repository.saveShowTooltips(show) }
+    }
+
+    fun openGuidedSetup() {
+        _uiState.update { it.copy(showGuidedSetupDialog = true) }
+    }
+
+    fun dismissGuidedSetup() {
+        _uiState.update { it.copy(showGuidedSetupDialog = false) }
+    }
+
+    fun completeGuidedSetup() {
+        _uiState.update { it.copy(guidedSetupCompleted = true, showGuidedSetupDialog = false) }
+        viewModelScope.launch { repository.saveGuidedSetupCompleted(true) }
+        appendLog(LogLevel.OK, "Guided setup completed.")
+    }
+
+    fun updateSettingsSearchQuery(query: String) {
+        _uiState.update { it.copy(settingsSearchQuery = query) }
+    }
+
+    fun applyRecommendedSettings() {
+        val state = _uiState.value
+        val rec = StudioAdvisor.recommendSettings(
+            capabilities = state.deviceCapabilities,
+            networkHealth = networkHealth.value,
+            preferFacebookCompatibility = state.rtmpSettings.isFacebookEndpoint,
+        )
+        val updated = state.rtmpSettings.copy(
+            outputResolution = rec.resolution,
+            fps = rec.fps,
+            videoBitrateKbps = rec.bitrateKbps,
+            videoCodec = rec.codec,
+            keyframeIntervalSec = rec.keyframeIntervalSec,
+            adaptiveBitrateEnabled = true,
+        )
+        updateRtmpSettings(updated)
+        refreshCapabilities(state.outputFormat, rec.codec)
+        _uiState.update { it.copy(statusBanner = "Applied recommended: ${rec.resolution.shortLabel}@${rec.fps}fps • ${rec.bitrateKbps} kbps (${rec.codec.shortLabel})") }
+        appendLog(LogLevel.OK, "Applied recommended settings: ${rec.rationale}")
+    }
+
+    fun clearSessionHistory() {
+        _uiState.update { it.copy(sessionHistory = emptyList()) }
+        viewModelScope.launch { repository.saveSessionHistory(emptyList()) }
+        appendLog(LogLevel.INFO, "Cleared broadcast session history.")
     }
 
     fun toggleFullscreenPreview(enabled: Boolean) {
@@ -288,10 +517,104 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun refreshCapabilities(format: OutputFormat, codec: VideoCodec) {
+        viewModelScope.launch {
+            val caps = withContext(Dispatchers.Default) {
+                DeviceCapabilityDetector.detect(getApplication(), format, codec)
+            }
+            _uiState.update { it.copy(deviceCapabilities = caps) }
+        }
+    }
+
     fun setOutputFormat(format: OutputFormat) {
+        val dims = _uiState.value.rtmpSettings.outputResolution.resolveDimensions(format)
         _uiState.update { it.copy(outputFormat = format) }
-        appendLog(LogLevel.INFO, "Output canvas set to ${format.label} (${format.width}×${format.height}).")
+        refreshCapabilities(format, _uiState.value.rtmpSettings.videoCodec)
+        appendLog(LogLevel.INFO, "Output canvas set to ${format.label} (${dims.label}).")
         viewModelScope.launch { repository.saveOutputFormat(format) }
+    }
+
+    fun setOutputResolution(resolution: OutputResolution) {
+        val state = _uiState.value
+        val cap = state.deviceCapabilities.capabilityFor(resolution)
+        if (cap != null && !cap.supported) {
+            val msg = "${resolution.label} unsupported: ${cap.reason}"
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendLog(LogLevel.WARN, msg)
+            return
+        }
+        val safeFps = if (cap != null && state.rtmpSettings.fps !in cap.supportedFps) {
+            cap.supportedFps.maxOrNull() ?: 30
+        } else {
+            state.rtmpSettings.fps
+        }
+        val recBitrate = DeviceCapabilityDetector.recommendedBitrateKbps(resolution, safeFps, state.rtmpSettings.videoCodec)
+        val updated = state.rtmpSettings.copy(
+            outputResolution = resolution,
+            fps = safeFps,
+            videoBitrateKbps = recBitrate,
+        )
+        val dims = resolution.resolveDimensions(state.outputFormat)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        val hwLabel = if (cap?.hardwareBacked == true) "HW" else "SW"
+        appendLog(LogLevel.OK, "Output resolution set to ${dims.label}@${safeFps}fps ($hwLabel • ${recBitrate} kbps rec.).")
+    }
+
+    fun setOutputFps(fps: Int) {
+        val state = _uiState.value
+        val cap = state.deviceCapabilities.capabilityFor(state.rtmpSettings.outputResolution)
+        if (cap != null && cap.supported && fps !in cap.supportedFps) {
+            val msg = "${fps} fps is not supported at ${state.rtmpSettings.outputResolution.shortLabel} on this device."
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendLog(LogLevel.WARN, msg)
+            return
+        }
+        val updated = state.rtmpSettings.copy(fps = fps)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        appendLog(LogLevel.INFO, "Output frame rate set to ${fps} fps.")
+    }
+
+    fun setVideoCodec(codec: VideoCodec) {
+        val state = _uiState.value
+        if (codec == VideoCodec.H265 && !state.deviceCapabilities.h265Available) {
+            val msg = "No H.265 (HEVC) encoder detected on this device."
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendLog(LogLevel.WARN, msg)
+            return
+        }
+        val updated = state.rtmpSettings.copy(videoCodec = codec)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        refreshCapabilities(state.outputFormat, codec)
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        if (codec == VideoCodec.H265 && updated.isFacebookEndpoint) {
+            _uiState.update {
+                it.copy(statusBanner = "Warning: Facebook Live RTMPS typically requires H.264. Use H.265 only with Enhanced-RTMP servers.")
+            }
+        }
+        appendLog(LogLevel.INFO, "Video codec set to ${codec.label}.")
+    }
+
+    fun setBitrateMode(mode: EncoderBitrateMode) {
+        val updated = _uiState.value.rtmpSettings.copy(bitrateMode = mode)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        appendLog(LogLevel.INFO, "Encoder rate control set to ${mode.label}.")
+    }
+
+    fun setPreferHardwareEncoder(preferHw: Boolean) {
+        val updated = _uiState.value.rtmpSettings.copy(preferHardwareEncoder = preferHw)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        appendLog(LogLevel.INFO, if (preferHw) "Encoder mode: Hardware preferred." else "Encoder mode: Hardware only (strict).")
+    }
+
+    fun setAdaptiveBitrateEnabled(enabled: Boolean) {
+        val updated = _uiState.value.rtmpSettings.copy(adaptiveBitrateEnabled = enabled)
+        _uiState.update { it.copy(rtmpSettings = updated) }
+        viewModelScope.launch { repository.saveRtmpSettings(updated) }
+        appendLog(LogLevel.INFO, if (enabled) "Adaptive bitrate (ABR) enabled." else "Adaptive bitrate (ABR) disabled.")
     }
 
     fun setActiveSource(source: VideoSourceType) {
@@ -840,7 +1163,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun applyStreamPreset(preset: StreamPreset) {
-        val updatedRtmp = _uiState.value.rtmpSettings.copy(
+        val state = _uiState.value
+        val cap = state.deviceCapabilities.capabilityFor(preset.resolution)
+        if (cap != null && !cap.supported) {
+            val msg = "Preset '${preset.label}' unavailable: ${cap.reason}"
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendLog(LogLevel.WARN, msg)
+            return
+        }
+        val updatedRtmp = state.rtmpSettings.copy(
+            outputResolution = preset.resolution,
             videoBitrateKbps = preset.videoBitrateKbps,
             fps = preset.fps,
             audioBitrateKbps = preset.audioBitrateKbps,
@@ -852,6 +1184,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 rtmpSettings = updatedRtmp,
             )
         }
+        refreshCapabilities(preset.format, updatedRtmp.videoCodec)
         appendLog(LogLevel.OK, "Applied preset '${preset.label}' (${preset.description}).")
         viewModelScope.launch {
             repository.saveOutputFormat(preset.format)
@@ -883,7 +1216,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val ctx = getApplication<Application>()
         BroadcastForegroundService.onServiceReady = {
             BroadcastForegroundService.onServiceReady = null
-            val ok = broadcastEngine.startScreenCapture(resultCode, data, _uiState.value.outputFormat)
+            val ok = broadcastEngine.startScreenCapture(
+                resultCode = resultCode,
+                data = data,
+                outputFormat = _uiState.value.outputFormat,
+                outputResolution = _uiState.value.rtmpSettings.outputResolution,
+            )
             if (ok) {
                 _uiState.update {
                     it.copy(
@@ -966,7 +1304,42 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setFacebookCaptureMode(mode: FacebookCaptureMode) {
         _uiState.update { it.copy(facebookCaptureMode = mode) }
+        val isFbActive = _uiState.value.activeSource == VideoSourceType.FACEBOOK_EMBED
+        if (isFbActive) {
+            broadcastEngine.setActiveSourceMode(
+                isCamera = false,
+                isImage = false,
+                isLocalOrHls = false,
+                sourceModeId = VideoSourceType.FACEBOOK_EMBED.id,
+                isFacebookVideoOnly = mode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW,
+            )
+        }
+        if (mode != FacebookCaptureMode.VIDEO_ONLY_WEBVIEW) {
+            broadcastEngine.updateFacebookVideoCaptureState(FacebookVideoCaptureState())
+        }
         appendLog(LogLevel.INFO, "Facebook source mode switched to ${mode.label}.")
+    }
+
+    fun onFacebookVideoOnlyFrame(bitmap: Bitmap, sourceWidth: Int, sourceHeight: Int) {
+        broadcastEngine.setFacebookVideoOnlyFrame(bitmap, sourceWidth, sourceHeight)
+    }
+
+    fun onFacebookVideoCaptureStateChanged(state: FacebookVideoCaptureState) {
+        val prev = broadcastEngine.facebookVideoCaptureState.value
+        broadcastEngine.updateFacebookVideoCaptureState(state)
+        if (prev.status != state.status) {
+            when (state.status) {
+                FacebookVideoCaptureStatus.CAPTURING ->
+                    appendLog(LogLevel.OK, "Facebook video-only player crop active (${state.playerRectWidthPx}×${state.playerRectHeightPx}px, source ${state.sourceVideoWidth}×${state.sourceVideoHeight}).")
+                FacebookVideoCaptureStatus.DRM_PROTECTED ->
+                    appendLog(LogLevel.ERROR, "Facebook video-only blocked: ${state.lastError}")
+                FacebookVideoCaptureStatus.NO_VIDEO_FOUND ->
+                    appendLog(LogLevel.WARN, "Facebook video-only: No <video> player element found on page.")
+                FacebookVideoCaptureStatus.ERROR, FacebookVideoCaptureStatus.UNSUPPORTED ->
+                    appendLog(LogLevel.ERROR, "Facebook video-only error: ${state.lastError}")
+                else -> Unit
+            }
+        }
     }
 
     fun updateFacebookInput(raw: String) {
@@ -975,21 +1348,32 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repository.saveFacebookInput(raw) }
     }
 
-    fun loadFacebookEmbedToStage() {
+    fun loadFacebookEmbedToStage(modeOverride: FacebookCaptureMode? = null) {
         val analysis = _uiState.value.facebookAnalysis
-        val url = analysis.pluginEmbedUrl
+        val targetMode = modeOverride ?: _uiState.value.facebookCaptureMode
+        // Prefer direct HTTPS page for Video-Only DOM <video> isolation; pluginEmbedUrl otherwise.
+        val url = if (targetMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW) {
+            analysis.extractedUrl?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: analysis.pluginEmbedUrl
+        } else {
+            analysis.pluginEmbedUrl
+        }
         if (!analysis.canAttemptWebView || url == null) {
             _uiState.update {
                 it.copy(statusBanner = analysis.summary.ifBlank { "Enter a valid Facebook Live URL or iframe first." })
             }
             return
         }
+        val useVideoOnly = targetMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW
         _uiState.update {
             it.copy(
                 facebookEmbedLoadedUrl = url,
-                facebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
+                facebookCaptureMode = targetMode,
                 activeSource = VideoSourceType.FACEBOOK_EMBED,
-                statusBanner = "Facebook Preview loaded (NOT encoded into RTMP — switch to Live Input to capture).",
+                statusBanner = if (useVideoOnly) {
+                    "Isolated Video-Only WebView loaded — cropping strictly to <video> player bounds."
+                } else {
+                    "Facebook Preview loaded (NOT encoded into RTMP — switch to Video Only or Live Input to capture)."
+                },
             )
         }
         broadcastEngine.setActiveSourceMode(
@@ -997,8 +1381,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isImage = false,
             isLocalOrHls = false,
             sourceModeId = VideoSourceType.FACEBOOK_EMBED.id,
+            isFacebookVideoOnly = useVideoOnly,
         )
-        appendLog(LogLevel.WARN, "Facebook embed loaded in Preview-Only WebView (NOT sent to RTMP stream). Use Live Input (Screen Capture) for permitted live video.")
+        appendLog(
+            if (useVideoOnly) LogLevel.OK else LogLevel.WARN,
+            if (useVideoOnly) {
+                "Facebook isolated Video-Only capture loaded (PixelCopy cropped strictly to player; no full-screen fallback)."
+            } else {
+                "Facebook embed loaded in Preview-Only WebView (NOT sent to RTMP stream)."
+            },
+        )
     }
 
     // --- Layers ---
@@ -1324,22 +1716,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val state = _uiState.value
-        if (state.activeSource == VideoSourceType.FACEBOOK_EMBED && !isScreenCaptureActive.value) {
+        val fbVideoOnlyReady = state.facebookCaptureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW &&
+            facebookVideoCaptureState.value.isCapturingLive
+        if (state.activeSource == VideoSourceType.FACEBOOK_EMBED && !isScreenCaptureActive.value && !fbVideoOnlyReady) {
+            val fbStatus = facebookVideoCaptureState.value.status
+            val reason = when (fbStatus) {
+                FacebookVideoCaptureStatus.DRM_PROTECTED -> "DRM-protected Facebook video detected — cannot broadcast protected content."
+                FacebookVideoCaptureStatus.NO_VIDEO_FOUND -> "No <video> player detected in Facebook WebView."
+                FacebookVideoCaptureStatus.UNSUPPORTED, FacebookVideoCaptureStatus.ERROR -> "Video-only capture failed — check Sources diagnostics."
+                else -> "Facebook Embed is Preview-Only. Start Video Only capture or Live Screen Capture before going live."
+            }
             _uiState.update {
                 it.copy(
                     activeTab = StudioTab.SOURCES,
-                    facebookCaptureMode = FacebookCaptureMode.LIVE_SCREEN_CAPTURE,
-                    statusBanner = "Facebook Embed is Preview-Only. Start Live Screen Capture before going live.",
+                    statusBanner = reason,
                 )
             }
-            appendLog(LogLevel.WARN, "Go Live blocked: Facebook Embed is Preview-Only without active MediaProjection capture.")
+            appendLog(LogLevel.WARN, "Go Live blocked: $reason")
             return
         }
         if (!state.rtmpSettings.isConfigured) {
             _uiState.update {
                 it.copy(
-                    activeTab = StudioTab.STREAM,
-                    statusBanner = "Enter your RTMP Server URL and Stream Key to start broadcasting.",
+                    activeTab = StudioTab.SETTINGS,
+                    statusBanner = "Enter your RTMP Server URL and Stream Key in Settings to start broadcasting.",
                 )
             }
             appendLog(LogLevel.WARN, "Go Live tapped before RTMP endpoint & Stream Key were configured.")

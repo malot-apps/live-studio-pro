@@ -45,8 +45,29 @@ class MainActivity : ComponentActivity() {
         )
 
         setContent {
-            LiveStudioProTheme {
-                val uiState by studioViewModel.uiState.collectAsStateWithLifecycle()
+            val uiState by studioViewModel.uiState.collectAsStateWithLifecycle()
+            val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+            val useDark = when (uiState.themeMode) {
+                com.example.model.AppThemeMode.DARK -> true
+                com.example.model.AppThemeMode.LIGHT -> false
+                com.example.model.AppThemeMode.SYSTEM -> systemDark
+            }
+            DisposableEffect(useDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (useDark) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (useDark) {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
+            LiveStudioProTheme(themeMode = uiState.themeMode) {
                 val broadcastState by studioViewModel.broadcastState.collectAsStateWithLifecycle()
                 val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
                 val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()

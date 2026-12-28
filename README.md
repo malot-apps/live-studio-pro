@@ -24,16 +24,15 @@ https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudi
    ```bash
    adb install -r LiveStudioPro.apk
    ```
-4. Launch **Live Studio Pro**, grant Camera / Microphone / Notification permissions when prompted, and configure your Facebook RTMPS Server URL and Stream Key in the **Stream** tab.
+4. Launch **Live Studio Pro**, grant Camera / Microphone / Notification permissions when prompted, follow the **Guided Setup Wizard** on the **Home (Dashboard)** tab, and configure your Facebook RTMPS Server URL and Stream Key in the **Settings** tab.
 
 ---
 
-**Live Studio Pro** is a native Android live streaming studio built with **Kotlin**, **Jetpack Compose**, **CameraX**, **MediaProjection**, **MediaCodec (H.264 / AAC-LC)**, and a direct TCP/TLS **RTMP / RTMPS** publishing engine — **no VPS or cloud streaming relay required**.
+**Live Studio Pro** is a native Android live streaming platform built with **Kotlin**, **Jetpack Compose**, **CameraX**, **MediaProjection**, **MediaCodec (H.264 / H.265 / AAC-LC)**, and a direct TCP/TLS **RTMP / RTMPS** publishing engine — **no VPS or cloud streaming relay required**.
 
-> **Audit & Verification Honesty Note:**
-> - The referenced repository (`https://github.com/malot-apps/live-studio-pro.git`) and **`Dadu Studio.apk`** were **not accessible / not present** in this offline build container, so no binary inspection of `Dadu Studio.apk` could be performed and no remote Git push could be executed. All upgrades, modular engines, automated tests, and CI/CD updates were built cleanly inside this workspace.
-> - Wire-level RTMP handshake, AMF0 framing, chunking, `PingRequest`→`PingResponse`, FLV/AVCC sequence headers, Annex-B→AVCC conversion, monotonic A/V timestamps, HLS URL validation, playlist/Stop-at-End/Loop transitions, rotation metadata orientation, GOP clamping, Facebook presets, and no-video diagnosis are **verified by automated unit and local TCP loopback integration tests** (`:app:testDebugUnitTest`).
-> - **A live broadcast test against real Facebook Live ingest (`rtmps://live-api-s.facebook.com:443/rtmp/`) and publishing/verifying the remote GitHub release asset URL cannot be executed inside this offline container** without pushing to GitHub with signing secrets and broadcasting with a real Facebook Stream Key on an Android device.
+> **Audit & Verification Honesty Note (v2.5):**
+> - **Automated JVM & local TCP loopback tests** (`:app:testDebugUnitTest`) verify 6-tab navigation & theme tokens, `StudioAdvisor` smart hardware/network recommendations, error recovery diagnostics, searchable settings filtering, session history aggregation & DataStore JSON round-trips, resolution math (`360p`–`2160p 4K` × `16:9` / `9:16` / `1:1`), `DeviceCapabilityDetector` hardware/RAM gating, upscaling/genuine-4K authenticity checks, `FacebookVideoOnlyHelper` HTTPS allowlist / `PixelCopy` crop clamping / DRM `mediaKeys` & black-frame detection, `AdaptiveBitrateController` hysteresis, Enhanced-RTMP H.265 (`hvc1`) FLV muxing, and `RtmpClient` loopback Enhanced-RTMP negotiation — alongside all prior H.264, AMF0, keep-alive, playlist, scene, and graphics tests.
+> - **NOT validated inside this offline cloud container** (no physical Android device, GPU encoder, adb, Facebook account, or live RTMP ingest key available): real Facebook WebView video-only `PixelCopy` capture, real hardware `MediaCodec` 4K encoding stability/thermals, real H.264/H.265 RTMPS publishing to Facebook Live or custom ingest servers, and remote GitHub release publishing. Do **not** treat physical-device 4K or Facebook video-only capture as verified until you complete the checklist below on real hardware.
 
 ## Root Causes Fixed for Facebook Live Publishing
 
@@ -75,7 +74,39 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 
 ## Changelog
 
-### v2.3 (Current)
+### v2.5 (Current)
+- **Professional 6-Tab Platform Architecture**: Reorganized navigation into **`Dashboard (Home)`**, **`Studio`** (with **`Audio & Format`**, **`Overlays`**, and **`Encoder`** sub-tabs), **`Sources`**, **`Scenes`**, **`Analytics (Stats)`**, and **`Settings`** — using compact `NavigationBar` on phones and `NavigationRail` + split deck on tablets (`>= 840.dp`).
+- **Dark & Light Themes (`StudioTheme.palette`)**: Added semantic **Obsidian Broadcast (Dark)**, **Daylight Control Room (Light)**, and **System** theme modes with dynamic edge-to-edge system bar style syncing.
+- **Beginner / Advanced Modes, Guided Setup & Customizable Workspace**:
+  - Added **Experience Mode** toggle (**Beginner** with contextual tooltips & smart recommendations vs. **Advanced** with full encoder/GOP/CBR/VBR/HW-strict controls).
+  - Added **4-step Guided Setup Wizard** (`Hardware & Link Check` → `Choose Video Source` → `Broadcast Destination` → `Ready for Broadcast`).
+  - Added **Workspace Layout Density** (`Compact`, `Balanced`, `Large Stage`) dynamically adjusting the phone preview stage split ratio, persisted via DataStore.
+- **Command Center (`DashboardPanel`) & Searchable Settings (`SettingsPanel`)**:
+  - Command Center features live status hero card, real-time telemetry tiles, 4-point Readiness Checklist, Smart Recommendation one-tap apply, quick scene switcher, recent sessions, loading/offline/empty states.
+  - Instant searchable Settings filtering across Appearance, Workspace, RTMP/RTMPS, Pro Encoder, Local Recording, Scheduler, and honest Device Capabilities.
+- **Real-Time Analytics & Intelligent Advisor (`StudioAdvisor.kt`, `AnalyticsPanel.kt`)**:
+  - Live Canvas-drawn **bitrate & FPS sparklines** populated strictly from real 1-second broadcast samples (empty state shown when idle — zero simulated graphs).
+  - Persistent **Session History** (capped at 50 records via DataStore JSON) with aggregate totals, **Network & Error Recovery Advisor**, and filterable Engine Logs (`All`, `OK`, `Warn`, `Error`).
+- **Added `PlatformUpgradeTest.kt`**: Covers 6-tab navigation enums, Dark/Light palettes, `StudioAdvisor` recommendations & recovery guidance, searchable settings filtering, session aggregation, safe host extraction, and session history JSON round-trips.
+
+### v2.4
+- **Facebook Video-Only Capture (`FacebookVideoOnlyCapture.kt`)**:
+  - Adds a third explicit mode tab (**`Video Only`**) alongside `Preview` and `Live Input` inside **Sources → Facebook Embed → Live**.
+  - Runs an isolated, HTTPS-allowlisted `WebView` with **zero `addJavascriptInterface` exposure** and a read-only DOM probe that locates the active `<video>` player element bounding box (CSS → DPR → Window coordinates, strictly clamped inside the WebView bounds so phone UI, browser chrome, comments, and reactions are excluded).
+  - Captures ONLY the cropped player region via **`PixelCopy.request(window, rect, ...)`** on a dedicated `HandlerThread` with double-buffered bitmaps (requires **Android 8.0 / API 26+**).
+  - **No silent full-screen fallback**: missing `<video>`, API `< 26`, non-Facebook URLs, paused playback, cross-origin `<iframe>` limitations, EME `mediaKeys` DRM signals, sustained black frames, and `PixelCopy` error codes all surface explicit error states on the stage, diagnostics card, and Go Live guard.
+- **Professional Live Output & Hardware Capability Detection (`DeviceCapabilityDetector.kt`)**:
+  - Configurable output resolution tiers: **`360p` (640×360)**, **`480p` (854×480)**, **`720p` (1280×720)**, **`1080p` (1920×1080)**, **`1440p` (2560×1440)**, and **`2160p 4K` (3840×2160)** — dynamically resolved to exact even dimensions for `16:9`, `9:16`, and `1:1`.
+  - Frame rates: **`24`, `25`, `30`, `50`, and `60 FPS`**, filtered dynamically per resolution against `MediaCodecInfo.VideoCapabilities.areSizeAndRateSupported(...)`.
+  - Memory & encoder gating: **never advertises software-only or low-RAM 1440p/4K** (`>= 3 GB RAM` for 1440p, `>= 5 GB RAM` for 4K, hardware encoder strictly required). Unsupported tiers are disabled with the exact hardware/RAM reason.
+  - **Genuine 4K vs. Upscaled Honesty**: Tracks source dimensions alongside actual encoded dimensions and displays an explicit **`UPSCALED (NOT genuine 4K)`** warning when the input source is smaller than the configured output resolution.
+- **Enhanced-RTMP H.265 (`hvc1`), Rate Control & Adaptive Bitrate (`AdaptiveBitrateController.kt`)**:
+  - Added selectable **`H.264 (AVC)`** and **Enhanced-RTMP `H.265 (HEVC / hvc1)`** video encoding + FLV `HEVCDecoderConfigurationRecord` muxing (`FlvMuxerHelper`) + `fourCcList: ["hvc1"]` negotiation in `RtmpClient`. *(Note: Facebook Live RTMPS primarily requires H.264; the UI warns explicitly if H.265 is selected for a Facebook endpoint.)*
+  - Added **`CBR` / `VBR`** rate control selection (with graceful fallback when hardware omits CBR), bitrate slider up to device max (capped at 25 Mbps), GOP `1s–4s`, **Hardware-Preferred vs Hardware-Only** toggle, and hysteresis-guarded **Adaptive Bitrate (ABR)** reacting to dropped frames, RTMP write latency, and upstream bandwidth.
+  - Upgraded **Pipeline Stages & Diagnostics** and stage HUD with actual vs. target resolution, source resolution, genuine-4K/upscaled banner, codec + HW/SW badge, ABR vs. target bitrate, target vs. actual FPS, A/V sync drift (`ms`), socket send latency (`ms`), connection health (`GOOD` / `LIMITED` / `CONGESTED` / `CRITICAL` / `STALLED`), and Facebook video-only status.
+- **Added `ProOutputAndVideoOnlyTest.kt`**: Verifies all 6 resolution tiers × 3 aspect ratios, SW/low-RAM 4K blocking, upscaling authenticity, Facebook allowlist/crop/DRM/error evaluation, ABR congestion step-down & recovery, Enhanced-RTMP HEVC muxing, and loopback `fourCcList: ["hvc1"]` negotiation.
+
+### v2.3
 - **Facebook Embed-to-Live Separation (`Preview Mode` vs. `Live Input`)**: Explicitly separated sandboxed WebView preview (`PREVIEW_ONLY`, never encoded into RTMP) from real Android `MediaProjection` capture (`LIVE_SCREEN_CAPTURE`) in `SourcesAndFacebookPanel` and `StudioCanvasStage`. Added a hard **Go Live guard** in both `StudioViewModel` and `LiveBroadcastEngine` so attempting to broadcast while on `FACEBOOK_EMBED` without active Screen Capture refuses to transmit a blank standby canvas and prompts the user to switch to **Live Input**.
 - **URL Classification, Login-Wall Detection & External Unwrapping**: Upgraded `FacebookEmbedParser` to support `fb.gg`, detect `Group / Private`, `Share Link`, `Reel`, `Watch`, `Public Video / Live`, and `Video Plugin` categories, flag login-walled URLs (`likelyLoginRestricted`), block unsafe WebView attempts on shortlinks/private paths, and unwrap `video.php?href=...` so **`1. Open in Facebook / Browser`** launches the actual video page securely (`https://` allowlist).
 - **Android 10+ Internal Audio Capture & Mixing (`AudioPlaybackCapture`)**: Added `CaptureAudioSource` (`App + Mic`, `App Audio`, `Mic Only`) inside `LiveBroadcastEngine`, capturing permitted internal playback audio via `AudioPlaybackCaptureConfiguration` (`USAGE_MEDIA`, `USAGE_GAME`, `USAGE_UNKNOWN`) mixed in real time with Microphone and BGM PCM streams, plus silent-buffer detection for apps that block internal capture (`ALLOW_CAPTURE_BY_NONE`).
@@ -121,12 +152,36 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 ### v1.0
 - Fixed Facebook RTMPS publishing root causes: `ImageReader` `rewind()`/padded `rowStride`, `COLOR_FormatYUV420Flexible`, Annex-B→AVCC filtering, cumulative RTMP `Acknowledgement (3)`, `SocketTimeoutException`-safe keep-alive, `PingRequest`→`PingResponse`, `FCUnpublish`, strict `Connecting`→`Publishing`→`Live` gating, AES-256-GCM key encryption, and loopback test suite.
 
-## Honest Limitations (Facebook Embed, RTMP & Scheduling)
+## Supported Devices, Genuine 4K & Limitations
 
-- A Facebook `<iframe>` embed or `facebook.com` video URL **cannot** be read as a raw video stream because of Facebook's `X-Frame-Options`, CSP, login walls, and DRM protections.
-- The **Facebook Embed** source loads strictly inside a sandboxed **preview-only** WebView (`https://www.facebook.com/plugins/video.php`). It is **not** captured directly by the RTMP encoder.
-- **Scheduled Streams on Android 14+**: Android prohibits silently starting `MediaProjection` screen capture or camera capture from the background without explicit foreground user interaction. Keep **Live Studio Pro** open when using auto-start countdowns, or pick **Notify Only** to receive a launch reminder notification.
-- Use Android **Screen / App Capture** (`MediaProjection`) to capture another app window, or **Camera** / **Local Image** / **MP4** / **HLS** for native compositing.
+### Supported Resolution & Codec Matrix (Device-Gated at Runtime)
+| Tier | 16:9 | 9:16 | 1:1 | Typical Requirements |
+| :--- | :--- | :--- | :--- | :--- |
+| **360p SD** | 640×360 | 360×640 | 360×360 | All API 24+ devices |
+| **480p SD** | 854×480 | 480×854 | 480×480 | All API 24+ devices |
+| **720p HD** | 1280×720 | 720×1280 | 720×720 | Recommended default for mobile & Facebook Live |
+| **1080p FHD** | 1920×1080 | 1080×1920 | 1080×1080 | Modern mid-range/flagship hardware encoder |
+| **1440p QHD** | 2560×1440 | 1440×2560 | 1440×1440 | Hardware encoder + `>= 3 GB` RAM |
+| **2160p 4K UHD** | 3840×2160 | 2160×3840 | 2160×2160 | Hardware encoder + `>= 5 GB` RAM (flagship SoCs) |
+
+### Honest Limitations (Facebook Video-Only, DRM, 4K & RTMP)
+- **Facebook Video-Only Audio**: Android `PixelCopy` captures video pixels strictly from the cropped `<video>` rectangle (no internal WebView audio). Mix stream audio using **Microphone** and/or **Background Music (BGM)**.
+- **Cross-Origin `<iframe>` & Login Walls**: Embedded `plugins/video.php` iframes block DOM inspection of `<video>` width/DRM flags. Direct public `https://www.facebook.com/.../videos/...` URLs work best; private/group videos require user login or **Live Input (`MediaProjection`)**.
+- **DRM / Protected Video**: Content protected by Widevine/EME (`mediaKeys`) or `FLAG_SECURE` cannot and will not be bypassed. Capture stops honestly and displays **`DRM PROTECTED`**.
+- **API `< 26` Devices**: `PixelCopy` requires Android 8.0 (API 26+); older devices see **`UNSUPPORTED`** with no silent full-screen fallback.
+- **Facebook Live Codec Requirement**: Facebook Live RTMPS (`rtmps://live-api-s.facebook.com:443/rtmp/`) expects **H.264 (`avc1`)**. Use **H.265 (`hvc1`)** only with Enhanced-RTMP-compatible ingest servers (YouTube Live, custom SRS/NGINX/MediaMTX builds).
+- **Genuine 4K vs. Upscaling**: Selecting `2160p 4K` encodes a 3840×2160 bitstream, but it is **only genuine 4K** when your camera/MP4/source delivers `>= 3840×2160` native pixels. Lower-resolution sources trigger an explicit **`UPSCALED (NOT genuine 4K)`** diagnostic warning.
+- **Scheduled Streams on Android 14+**: Android prohibits silently starting `MediaProjection` or camera capture from the background without foreground user interaction. Keep **Live Studio Pro** open when using auto-start countdowns, or pick **Notify Only**.
+
+## Physical Device Validation Checklist (Not Yet Run in Cloud Container)
+
+Before declaring production readiness on target hardware, run these checks on physical Android devices (recommended: one mid-range 4–6 GB phone + one flagship `>= 8 GB` 4K-capable phone):
+1. **Facebook Video-Only Capture**: Load a public Facebook video URL in `Video Only` mode; verify the PixelCopy crop contains **only** the video player (no navigation bar, comments, or reactions). Verify DRM/private videos halt cleanly with an error instead of falling back to full-screen capture.
+2. **Real 4K Encoding Diagnostics**: Select `2160p 4K` with a native 4K camera or 4K MP4 source on a flagship phone; verify **Stream → Diagnostics** shows `ENCODED: 3840×2160`, `SOURCE: 3840×2160` (or higher), `HW` encoder name, green **Genuine 4K verified** banner, stable FPS, and acceptable thermals over 10+ minutes.
+3. **Upscaling Detection**: Switch source to 720p/1080p while output remains `2160p 4K`; confirm the amber **Upscaled output warning** appears.
+4. **Live RTMP / RTMPS Ingest**: Stream **H.264** to Facebook Live Producer (`rtmps://live-api-s.facebook.com:443/rtmp/`) and verify `AVC HDR: SENT`, `KEYFRAMES > 0`, smooth playback, and A/V sync (`A/V DRIFT`). Inspect received stream dimensions/FPS/bitrate server-side (`ffprobe` / ingest dashboard) to confirm actual published quality matches selected quality.
+5. **Enhanced-RTMP H.265 Test**: Test `H.265 (HEVC)` against an Enhanced-RTMP-compatible server (e.g., MediaMTX / SRS / YouTube) and verify `HEVC HDR: SENT` and clean decoding.
+6. **ABR & Reconnect Drill**: Toggle Wi-Fi/airplane mode or throttle uplink mid-stream; verify ABR steps down bitrate under congestion, recovers after stability, and auto-reconnects cleanly within 5 attempts.
 
 ## Permissions
 

@@ -6,18 +6,25 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AppThemeMode
 import com.example.model.AudioMixSettings
+import com.example.model.EncoderBitrateMode
+import com.example.model.ExperienceMode
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
+import com.example.model.OutputResolution
 import com.example.model.PipLayout
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
 import com.example.model.RtmpSettings
 import com.example.model.SourceTransform
+import com.example.model.StreamSessionRecord
 import com.example.model.StudioLayer
 import com.example.model.StudioScene
+import com.example.model.VideoCodec
 import com.example.model.VideoSourceType
+import com.example.model.WorkspaceDensity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -36,6 +43,12 @@ data class PersistedStudioConfig(
     val scenes: List<StudioScene> = emptyList(),
     val activeSceneId: String = "",
     val audioMix: AudioMixSettings = AudioMixSettings(),
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val experienceMode: ExperienceMode = ExperienceMode.BEGINNER,
+    val workspaceDensity: WorkspaceDensity = WorkspaceDensity.BALANCED,
+    val showTooltips: Boolean = true,
+    val guidedSetupCompleted: Boolean = false,
+    val sessionHistory: List<StreamSessionRecord> = emptyList(),
 )
 
 class StudioPreferencesRepository(private val context: Context) {
@@ -59,6 +72,17 @@ class StudioPreferencesRepository(private val context: Context) {
         val SCENES_JSON = stringPreferencesKey("scenes_json")
         val ACTIVE_SCENE_ID = stringPreferencesKey("active_scene_id")
         val AUDIO_MIX_JSON = stringPreferencesKey("audio_mix_json")
+        val OUTPUT_RESOLUTION = stringPreferencesKey("output_resolution")
+        val VIDEO_CODEC = stringPreferencesKey("video_codec")
+        val BITRATE_MODE = stringPreferencesKey("bitrate_mode")
+        val PREFER_HW_ENCODER = booleanPreferencesKey("prefer_hw_encoder")
+        val ABR_ENABLED = booleanPreferencesKey("abr_enabled")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val EXPERIENCE_MODE = stringPreferencesKey("experience_mode")
+        val WORKSPACE_DENSITY = stringPreferencesKey("workspace_density")
+        val SHOW_TOOLTIPS = booleanPreferencesKey("show_tooltips")
+        val GUIDED_SETUP_DONE = booleanPreferencesKey("guided_setup_done")
+        val SESSION_HISTORY_JSON = stringPreferencesKey("session_history_json")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
@@ -77,6 +101,11 @@ class StudioPreferencesRepository(private val context: Context) {
             keyframeIntervalSec = (prefs[Keys.KEYFRAME_INTERVAL] ?: 2).coerceIn(1, 4),
             audioEnabled = prefs[Keys.AUDIO_ENABLED] ?: true,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
+            outputResolution = OutputResolution.fromId(prefs[Keys.OUTPUT_RESOLUTION]),
+            videoCodec = VideoCodec.fromId(prefs[Keys.VIDEO_CODEC]),
+            bitrateMode = EncoderBitrateMode.fromId(prefs[Keys.BITRATE_MODE]),
+            preferHardwareEncoder = prefs[Keys.PREFER_HW_ENCODER] ?: true,
+            adaptiveBitrateEnabled = prefs[Keys.ABR_ENABLED] ?: true,
         )
         val format = OutputFormat.fromId(prefs[Keys.OUTPUT_FORMAT])
         val fbInput = prefs[Keys.FACEBOOK_INPUT].orEmpty()
@@ -95,6 +124,12 @@ class StudioPreferencesRepository(private val context: Context) {
         val activeSceneId = prefs[Keys.ACTIVE_SCENE_ID]?.takeIf { id -> scenes.any { it.id == id } }
             ?: scenes.firstOrNull()?.id.orEmpty()
         val audioMix = prefs[Keys.AUDIO_MIX_JSON]?.let { decodeAudioMix(it) } ?: AudioMixSettings()
+        val themeMode = AppThemeMode.fromId(prefs[Keys.THEME_MODE])
+        val experienceMode = ExperienceMode.fromId(prefs[Keys.EXPERIENCE_MODE])
+        val workspaceDensity = WorkspaceDensity.fromId(prefs[Keys.WORKSPACE_DENSITY])
+        val showTooltips = prefs[Keys.SHOW_TOOLTIPS] ?: true
+        val guidedSetupDone = prefs[Keys.GUIDED_SETUP_DONE] ?: false
+        val sessionHistory = prefs[Keys.SESSION_HISTORY_JSON]?.let { decodeSessionHistory(it) } ?: emptyList()
         PersistedStudioConfig(
             rtmpSettings = rtmp,
             outputFormat = format,
@@ -106,6 +141,12 @@ class StudioPreferencesRepository(private val context: Context) {
             scenes = scenes,
             activeSceneId = activeSceneId,
             audioMix = audioMix,
+            themeMode = themeMode,
+            experienceMode = experienceMode,
+            workspaceDensity = workspaceDensity,
+            showTooltips = showTooltips,
+            guidedSetupCompleted = guidedSetupDone,
+            sessionHistory = sessionHistory,
         )
     }
 
@@ -125,6 +166,11 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.KEYFRAME_INTERVAL] = settings.safeKeyframeIntervalSec()
             prefs[Keys.AUDIO_ENABLED] = settings.audioEnabled
             prefs[Keys.AUTO_RECONNECT] = settings.autoReconnect
+            prefs[Keys.OUTPUT_RESOLUTION] = settings.outputResolution.id
+            prefs[Keys.VIDEO_CODEC] = settings.videoCodec.id
+            prefs[Keys.BITRATE_MODE] = settings.bitrateMode.id
+            prefs[Keys.PREFER_HW_ENCODER] = settings.preferHardwareEncoder
+            prefs[Keys.ABR_ENABLED] = settings.adaptiveBitrateEnabled
         }
     }
 
@@ -176,6 +222,90 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.AUDIO_MIX_JSON] = encodeAudioMix(mix)
         }
     }
+
+    suspend fun saveThemeMode(mode: AppThemeMode) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.THEME_MODE] = mode.id
+        }
+    }
+
+    suspend fun saveExperienceMode(mode: ExperienceMode) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.EXPERIENCE_MODE] = mode.id
+        }
+    }
+
+    suspend fun saveWorkspaceDensity(density: WorkspaceDensity) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.WORKSPACE_DENSITY] = density.id
+        }
+    }
+
+    suspend fun saveShowTooltips(show: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SHOW_TOOLTIPS] = show
+        }
+    }
+
+    suspend fun saveGuidedSetupCompleted(completed: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.GUIDED_SETUP_DONE] = completed
+        }
+    }
+
+    suspend fun saveSessionHistory(sessions: List<StreamSessionRecord>) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SESSION_HISTORY_JSON] = encodeSessionHistory(sessions.take(50))
+        }
+    }
+
+    internal fun encodeSessionHistory(sessions: List<StreamSessionRecord>): String {
+        val arr = JSONArray()
+        for (s in sessions) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("startedAtMs", s.startedAtMs)
+                    put("durationSec", s.durationSec)
+                    put("endpointHost", s.endpointHost)
+                    put("resolutionLabel", s.resolutionLabel)
+                    put("fps", s.fps)
+                    put("codecLabel", s.codecLabel)
+                    put("avgBitrateKbps", s.avgBitrateKbps)
+                    put("totalBytesSent", s.totalBytesSent)
+                    put("droppedFrames", s.droppedFrames)
+                    put("status", s.status)
+                    put("errorSummary", s.errorSummary)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    internal fun decodeSessionHistory(json: String): List<StreamSessionRecord> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    StreamSessionRecord(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        startedAtMs = o.optLong("startedAtMs", 0L),
+                        durationSec = o.optLong("durationSec", 0L),
+                        endpointHost = o.optString("endpointHost", "custom-rtmp"),
+                        resolutionLabel = o.optString("resolutionLabel", "720p"),
+                        fps = o.optInt("fps", 30),
+                        codecLabel = o.optString("codecLabel", "H.264"),
+                        avgBitrateKbps = o.optInt("avgBitrateKbps", 0),
+                        totalBytesSent = o.optLong("totalBytesSent", 0L),
+                        droppedFrames = o.optLong("droppedFrames", 0L),
+                        status = o.optString("status", "Completed"),
+                        errorSummary = o.optString("errorSummary", ""),
+                    ),
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
 
     private fun encodeAudioMix(mix: AudioMixSettings): String = JSONObject().apply {
         put("micVolume", mix.micVolume.toDouble())

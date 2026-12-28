@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraFront
 import androidx.compose.material.icons.rounded.CameraRear
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LayersClear
@@ -60,6 +61,8 @@ import com.example.model.CaptureAudioSource
 import com.example.model.FacebookCaptureMode
 import com.example.model.FacebookEmbedAnalysis
 import com.example.model.FacebookInputType
+import com.example.model.FacebookVideoCaptureState
+import com.example.model.FacebookVideoCaptureStatus
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
 import com.example.model.ScreenCaptureState
@@ -122,8 +125,10 @@ fun SourcesPanel(
     facebookCaptureMode: FacebookCaptureMode = FacebookCaptureMode.PREVIEW_ONLY,
     captureAudioSource: CaptureAudioSource = CaptureAudioSource.APP_AND_MIC,
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
+    facebookVideoCaptureState: FacebookVideoCaptureState = FacebookVideoCaptureState(),
     onSetFacebookCaptureMode: (FacebookCaptureMode) -> Unit = {},
     onSetCaptureAudioSource: (CaptureAudioSource) -> Unit = {},
+    onLoadFacebookVideoOnly: () -> Unit = {},
     onOpenExternalUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -388,11 +393,13 @@ fun SourcesPanel(
                 captureMode = facebookCaptureMode,
                 audioSource = captureAudioSource,
                 screenCaptureState = screenCaptureState,
+                videoCaptureState = facebookVideoCaptureState,
                 isScreenCaptureActive = isScreenCaptureActive,
                 onInputChange = onFacebookInputChange,
                 onSetCaptureMode = onSetFacebookCaptureMode,
                 onSetAudioSource = onSetCaptureAudioSource,
                 onLoadToStage = onLoadFacebookEmbed,
+                onLoadVideoOnlyToStage = onLoadFacebookVideoOnly,
                 onOpenExternalUrl = onOpenExternalUrl,
                 onRequestScreenCapture = onRequestScreenCapture,
                 onStopScreenCapture = onStopScreenCapture,
@@ -449,11 +456,13 @@ private fun FacebookEmbedInputCard(
     captureMode: FacebookCaptureMode,
     audioSource: CaptureAudioSource,
     screenCaptureState: ScreenCaptureState,
+    videoCaptureState: FacebookVideoCaptureState,
     isScreenCaptureActive: Boolean,
     onInputChange: (String) -> Unit,
     onSetCaptureMode: (FacebookCaptureMode) -> Unit,
     onSetAudioSource: (CaptureAudioSource) -> Unit,
     onLoadToStage: () -> Unit,
+    onLoadVideoOnlyToStage: () -> Unit,
     onOpenExternalUrl: (String) -> Unit,
     onRequestScreenCapture: () -> Unit,
     onStopScreenCapture: () -> Unit,
@@ -508,7 +517,7 @@ private fun FacebookEmbedInputCard(
                 }
             }
 
-            // Explicit Mode Separation: Preview Only vs Live Input (Screen Capture)
+            // Explicit Mode Separation: Preview Only | Video Only (PixelCopy) | Live Input (Screen Capture)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -518,20 +527,16 @@ private fun FacebookEmbedInputCard(
             ) {
                 FacebookCaptureMode.entries.forEach { mode ->
                     val selected = captureMode == mode
-                    val isLiveMode = mode == FacebookCaptureMode.LIVE_SCREEN_CAPTURE
+                    val (bgColor, accentColor, icon, shortLabel) = when (mode) {
+                        FacebookCaptureMode.PREVIEW_ONLY -> ModeStyle(SignalAmberDim, SignalAmber, Icons.Rounded.Visibility, "Preview")
+                        FacebookCaptureMode.VIDEO_ONLY_WEBVIEW -> ModeStyle(SignalCyanDim, SignalCyan, Icons.Rounded.CropFree, "Video Only")
+                        FacebookCaptureMode.LIVE_SCREEN_CAPTURE -> ModeStyle(SignalEmeraldDim, SignalEmerald, Icons.Rounded.ScreenShare, "Live Input")
+                    }
                     Surface(
                         onClick = { onSetCaptureMode(mode) },
                         shape = RoundedCornerShape(6.dp),
-                        color = when {
-                            selected && isLiveMode -> SignalEmeraldDim
-                            selected -> SignalAmberDim
-                            else -> ObsidianBg
-                        },
-                        border = if (selected) {
-                            BorderStroke(1.dp, if (isLiveMode) SignalEmerald else SignalAmber)
-                        } else {
-                            null
-                        },
+                        color = if (selected) bgColor else ObsidianBg,
+                        border = if (selected) BorderStroke(1.dp, accentColor) else null,
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 48.dp)
@@ -540,28 +545,20 @@ private fun FacebookEmbedInputCard(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
                         ) {
                             Icon(
-                                imageVector = if (isLiveMode) Icons.Rounded.ScreenShare else Icons.Rounded.Visibility,
+                                imageVector = icon,
                                 contentDescription = null,
-                                tint = when {
-                                    selected && isLiveMode -> SignalEmerald
-                                    selected -> SignalAmber
-                                    else -> StudioTextSecondary
-                                },
-                                modifier = Modifier.size(16.dp),
+                                tint = if (selected) accentColor else StudioTextSecondary,
+                                modifier = Modifier.size(15.dp),
                             )
-                            Spacer(modifier = Modifier.width(5.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (isLiveMode) "Live Input" else "Preview Mode",
-                                style = MaterialTheme.typography.labelMedium,
+                                text = shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = when {
-                                    selected && isLiveMode -> SignalEmerald
-                                    selected -> SignalAmber
-                                    else -> StudioTextSecondary
-                                },
+                                color = if (selected) accentColor else StudioTextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -694,6 +691,128 @@ private fun FacebookEmbedInputCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Load Sandboxed Preview (Not Live)", style = MaterialTheme.typography.labelLarge)
+                }
+            } else if (captureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW) {
+                // VIDEO-ONLY ISOLATED WEBVIEW CAPTURE (PixelCopy player bounds crop)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        color = SignalCyanDim,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, SignalCyan.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            text = "Video-Only Mode: Isolates ONLY the <video> player area inside the sandboxed HTTPS WebView via PixelCopy. Phone UI, browser chrome, comments, and reactions are excluded. Never falls back silently to full-screen capture.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioTextPrimary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+
+                    Button(
+                        onClick = onLoadVideoOnlyToStage,
+                        enabled = analysis.canAttemptWebView,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SignalCyan,
+                            contentColor = ObsidianBg,
+                            disabledContainerColor = ConsoleSurfaceHighest,
+                            disabledContentColor = StudioTextMuted,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("load_fb_video_only_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CropFree,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Load Video-Only Capture", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    }
+
+                    val voAccent = when (videoCaptureState.status) {
+                        FacebookVideoCaptureStatus.CAPTURING -> SignalEmerald
+                        FacebookVideoCaptureStatus.DRM_PROTECTED,
+                        FacebookVideoCaptureStatus.UNSUPPORTED,
+                        FacebookVideoCaptureStatus.ERROR,
+                        -> TallyLive
+                        FacebookVideoCaptureStatus.NO_VIDEO_FOUND,
+                        FacebookVideoCaptureStatus.PAUSED,
+                        FacebookVideoCaptureStatus.LOCATING_PLAYER,
+                        FacebookVideoCaptureStatus.LOADING,
+                        -> SignalAmber
+                        FacebookVideoCaptureStatus.IDLE -> StudioTextSecondary
+                    }
+
+                    Surface(
+                        color = ObsidianBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, voAccent.copy(alpha = 0.5f)),
+                        modifier = Modifier.testTag("fb_video_only_diagnostics_card"),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "PLAYER CROP: ${videoCaptureState.status.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = voAccent,
+                                )
+                                Text(
+                                    text = if (videoCaptureState.playerRectWidthPx > 0 && videoCaptureState.playerRectHeightPx > 0) {
+                                        "${videoCaptureState.framesCaptured}f • ${videoCaptureState.playerRectWidthPx}×${videoCaptureState.playerRectHeightPx}"
+                                    } else {
+                                        "${videoCaptureState.framesCaptured}f"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextSecondary,
+                                )
+                            }
+                            if (videoCaptureState.sourceVideoWidth > 0 && videoCaptureState.sourceVideoHeight > 0) {
+                                Text(
+                                    text = "Native <video>: ${videoCaptureState.sourceVideoWidth}×${videoCaptureState.sourceVideoHeight} (${videoCaptureState.methodLabel})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = StudioTextSecondary,
+                                )
+                            }
+                            Text(
+                                text = videoCaptureState.statusDetail,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (videoCaptureState.hasError) TallyLive else StudioTextSecondary,
+                            )
+                            if (videoCaptureState.isCrossOriginIframe) {
+                                Text(
+                                    text = "Note: Cross-origin iframe detected — browser blocks direct <video> DRM/size inspection. Direct Facebook video URLs work best.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SignalAmber,
+                                )
+                            }
+                            Text(
+                                text = "Audio routing: PixelCopy captures video pixels only; use Mic or BGM mixer for stream audio.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextMuted,
+                            )
+                            if (videoCaptureState.lastError.isNotBlank()) {
+                                Text(
+                                    text = "Error: ${videoCaptureState.lastError}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = TallyLive,
+                                )
+                            }
+                        }
+                    }
                 }
             } else {
                 // LIVE INPUT (MediaProjection) WORKFLOW
@@ -915,3 +1034,10 @@ internal fun LabeledSlider(
         )
     }
 }
+
+private data class ModeStyle(
+    val bg: androidx.compose.ui.graphics.Color,
+    val accent: androidx.compose.ui.graphics.Color,
+    val icon: ImageVector,
+    val label: String,
+)
