@@ -37,13 +37,15 @@ https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudi
 
 ## Root Causes Fixed for Facebook Live Publishing
 
-1. **H.264 SPS/PPS Extraction & AVC Sequence Header**: Extracts NAL types 7 (SPS) and 8 (PPS) from separate `csd-0`/`csd-1`, combined Annex-B `csd-0`, or `BUFFER_FLAG_CODEC_CONFIG` output buffers, and writes a valid ISO/IEC 14496-15 `AVCDecoderConfigurationRecord`.
-2. **Annex-B → AVCC & Slice Filtering**: Strips `AUD (9)`, `SPS (7)`, `PPS (8)`, and `FILLER (12)` NAL units from media tags, auto-detects `IDR (5)` keyframes, and drops empty non-slice tags instead of transmitting invalid 5-byte AVC packets.
-3. **RTMP Chunking, Keep-Alive & Flow Control**: Assigns dedicated chunk stream IDs (`control=2`, `command=3`, `metadata=4`, `audio=5`, `video=6`), negotiates `Window Acknowledgement Size` (`2_500_000`), sends `type="nonprivate"` + `objectEncoding=0.0` in `connect`, runs a live background reader thread answering server `PingRequest (6)` with `PingResponse (7)`, and enforces strict monotonic per-track timestamps.
-4. **RTMPS TLS Hostname Verification**: Enables `HTTPS` endpoint identification on `SSLSocket` connections for port 443 RTMPS ingest.
-5. **MediaCodec Stride / SliceHeight & Keyframe Delivery**: Honors hardware encoder `KEY_STRIDE` and `KEY_SLICE_HEIGHT` during NV12/I420 conversion, prefers hardware encoders with software fallback, requests an immediate sync frame, enforces a 2-second GOP, and waits for an actual IDR keyframe as the first video frame.
-6. **AAC-LC Audio Sync**: Uses exact sample-counted PTS timestamps, strips ADTS headers if emitted by an encoder, and provides a valid `AudioSpecificConfig` fallback (`[0x12, 0x10]` for 44.1 kHz stereo).
-7. **Honest `LIVE` State & Real Diagnostics**: Stays in `Connecting` until the AVC Sequence Header and first IDR keyframe are transmitted over the RTMP socket; the **Stream** tab displays real counters (`AVC HDR`, `AAC HDR`, `KEYFRAMES`, `AAC PKTS`, `PINGS`, and active encoder info).
+1. **Screen Capture (`MediaProjection` → `ImageReader`)**: Calls `buffer.rewind()` before reading, uses safe row-by-row RGBA copying when `rowStride` contains padding bytes (fixing silent `Buffer not large enough` drops on Android 13/14 GPUs), and counts real captured frames and errors so you can prove frames reach the encoder.
+2. **Hardware Encoder Compatibility (`MediaCodec`)**: Prefers `COLOR_FormatYUV420Flexible` via `getInputImage()` (exact per-plane `rowStride`/`pixelStride`), fixes odd-slice `NV12`/`I420` buffer sizing, enforces strict capacity checks (never truncates chroma), prefers hardware encoders with software fallback, and uses a 2-second GOP with immediate sync-frame request.
+3. **H.264 SPS/PPS, NAL Units & FLV Muxing**: Extracts SPS (NAL 7) and PPS (NAL 8) from separate `csd-0`/`csd-1`, combined Annex-B `csd-0`, or `BUFFER_FLAG_CODEC_CONFIG`, strips `AUD`/`SPS`/`PPS`/`FILLER`, drops empty tags, and validates every `AVCDecoderConfigurationRecord` and 4-byte AVCC length prefix before transmission.
+4. **RTMPS Reader, Cumulative Acknowledgements & Keep-Alive**:
+   - Fixes a critical bug where `SocketTimeoutException` inside the background reader terminated healthy broadcasts after 30 seconds of server silence.
+   - Fixes RTMP `Acknowledgement (3)` to send the **cumulative** total byte count received (per RTMP spec §5.4.3) instead of a reset delta.
+   - Answers server `PingRequest (6)` with `PingResponse (7)`, handles extended-timestamp `fmt=3` continuations, sends `FCUnpublish` before `deleteStream` on clean stop, and enforces `HTTPS` TLS hostname verification on port 443.
+5. **Separate Connection / Publish / Media-Transmission States**: `NetStream.Publish.Start` moves the app to **`PUBLISHING`** (NOT `LIVE`). The app only enters **`LIVE`** after a validated AVC Sequence Header, a valid IDR keyframe, and real media bytes are written to the socket. If no video packets transmit for >5s while `LIVE`, media status switches to **`STALLED`**.
+6. **Full Pipeline Diagnostics (Key-Safe)**: Exposes captured frames, queued/encoded frames, video/audio packets, keyframes, dropped/skipped frames, video/audio/total bytes, AVC/AAC header status, SPS/PPS sizes and profile/level, pings/acks, last video/audio timestamps, encoder errors, and RTMP failures — with stream keys encrypted at rest and redacted from logs and error messages.
 
 ## Features
 

@@ -19,9 +19,13 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
+import com.example.model.BroadcastDiagnostics
 import com.example.model.BroadcastState
+import com.example.model.ConnectionStage
 import com.example.model.LogLevel
+import com.example.model.MediaStage
 import com.example.model.OutputFormat
+import com.example.model.PublishStage
 import com.example.model.RtmpSettings
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
@@ -36,8 +40,10 @@ import java.util.concurrent.atomic.AtomicLong
  * Coordinates real MediaProjection screen capture, MediaCodec H.264/AAC hardware encoding,
  * FrameCompositor scene blending, and direct phone-based RTMP/RTMPS publishing.
  *
- * Strictly honest: only transitions to BroadcastState.Live AFTER the real TCP/TLS RTMP
- * server confirms NetStream.Publish.Start.
+ * Strictly honest state machine:
+ * - Connecting: TCP/TLS socket, RTMP v3 handshake, AMF0 connect
+ * - Publishing: NetStream.Publish.Start received (NOT yet live — awaiting SPS/PPS + IDR)
+ * - Live: ONLY after AVC Sequence Header + valid IDR keyframe + real media bytes are transmitted
  */
 class LiveBroadcastEngine(
     private val context: Context,
@@ -94,9 +100,25 @@ class LiveBroadcastEngine(
 
     private val framesSent = AtomicLong(0)
     private val droppedFrames = AtomicLong(0)
+    private val screenFramesCaptured = AtomicLong(0)
+    private val screenCaptureErrors = AtomicLong(0)
+    private val cameraFramesCaptured = AtomicLong(0)
+    private val framesQueuedToEncoder = AtomicLong(0)
+    private val encodedFrames = AtomicLong(0)
+    private val skippedEmptyTags = AtomicLong(0)
+    private val encoderErrors = AtomicLong(0)
+    @Volatile
+    private var lastEncoderError: String = ""
+    @Volatile
+    private var lastCaptureErrorLogged: Boolean = false
+    private var screenRowScratch: ByteArray = ByteArray(0)
+    private var screenPixelScratch: IntArray = IntArray(0)
 
     fun setCameraFrame(bitmap: Bitmap?) {
         latestCameraBitmap = bitmap
+        if (bitmap != null && !bitmap.isRecycled) {
+            cameraFramesCaptured.incrementAndGet()
+        }
     }
 
     fun setImageSourceUri(uriString: String?) {
@@ -143,30 +165,64 @@ class LiveBroadcastEngine(
 
         val reader = ImageReader.newInstance(captureW, captureH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
+        screenFramesCaptured.set(0)
+        screenCaptureErrors.set(0)
+        lastCaptureErrorLogged = false
         reader.setOnImageAvailableListener({ r ->
             val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 val plane = image.planes[0]
                 val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
+                buffer.rewind()
+                val imgW = image.width
+                val imgH = image.height
+                val pixelStride = plane.pixelStride.coerceAtLeast(1)
                 val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * image.width
-                val rawBmp = Bitmap.createBitmap(
-                    image.width + rowPadding / pixelStride,
-                    image.height,
-                    Bitmap.Config.ARGB_8888,
-                )
-                rawBmp.copyPixelsFromBuffer(buffer)
-                val cropped = if (rowPadding > 0) {
-                    Bitmap.createBitmap(rawBmp, 0, 0, image.width, image.height).also {
-                        rawBmp.recycle()
-                    }
+                val rowPadding = rowStride - pixelStride * imgW
+
+                val frameBitmap: Bitmap
+                if (rowPadding == 0 && pixelStride == 4 && buffer.remaining() >= imgW * imgH * 4) {
+                    frameBitmap = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                    frameBitmap.copyPixelsFromBuffer(buffer)
                 } else {
-                    rawBmp
+                    // Safe row-by-row copy avoids "Buffer not large enough" on padded Android GPUs
+                    val totalPixels = imgW * imgH
+                    if (screenPixelScratch.size != totalPixels) screenPixelScratch = IntArray(totalPixels)
+                    val rowBytesNeeded = imgW * pixelStride
+                    if (screenRowScratch.size < rowBytesNeeded) screenRowScratch = ByteArray(rowBytesNeeded)
+                    val startPos = buffer.position()
+                    for (y in 0 until imgH) {
+                        val rowStart = startPos + y * rowStride
+                        val avail = (buffer.limit() - rowStart).coerceAtLeast(0)
+                        val toRead = minOf(rowBytesNeeded, avail)
+                        if (toRead < 4) break
+                        buffer.position(rowStart)
+                        buffer.get(screenRowScratch, 0, toRead)
+                        val pxRowOffset = y * imgW
+                        for (x in 0 until imgW) {
+                            val srcOff = x * pixelStride
+                            if (srcOff + 3 >= toRead) break
+                            val rCh = screenRowScratch[srcOff].toInt() and 0xFF
+                            val gCh = screenRowScratch[srcOff + 1].toInt() and 0xFF
+                            val bCh = screenRowScratch[srcOff + 2].toInt() and 0xFF
+                            val aCh = screenRowScratch[srcOff + 3].toInt() and 0xFF
+                            screenPixelScratch[pxRowOffset + x] =
+                                (aCh shl 24) or (rCh shl 16) or (gCh shl 8) or bCh
+                        }
+                    }
+                    frameBitmap = Bitmap.createBitmap(screenPixelScratch, imgW, imgH, Bitmap.Config.ARGB_8888)
                 }
-                _screenPreviewBitmap.value = cropped
-            } catch (_: Exception) {
-                // Skip transient frame read issues
+                _screenPreviewBitmap.value = frameBitmap
+                val count = screenFramesCaptured.incrementAndGet()
+                if (count == 1L) {
+                    onLog(LogLevel.OK, "First real MediaProjection frame captured (${imgW}×${imgH}, rowStride=$rowStride, pxStride=$pixelStride).")
+                }
+            } catch (e: Exception) {
+                val errCount = screenCaptureErrors.incrementAndGet()
+                if (!lastCaptureErrorLogged) {
+                    lastCaptureErrorLogged = true
+                    onLog(LogLevel.ERROR, "Screen capture frame error (#$errCount): ${e.message ?: e::class.simpleName}")
+                }
             } finally {
                 image.close()
             }
@@ -184,7 +240,7 @@ class LiveBroadcastEngine(
         )
 
         _isScreenCaptureActive.value = true
-        onLog(LogLevel.OK, "Screen capture started (${captureW}×${captureH}).")
+        onLog(LogLevel.OK, "Screen capture session started (${captureW}×${captureH}); waiting for first frame…")
     }
 
     fun stopScreenCapture() {
@@ -219,7 +275,12 @@ class LiveBroadcastEngine(
         running.set(true)
         framesSent.set(0)
         droppedFrames.set(0)
-        _broadcastState.value = BroadcastState.Preparing("Initializing hardware encoders…")
+        framesQueuedToEncoder.set(0)
+        encodedFrames.set(0)
+        skippedEmptyTags.set(0)
+        encoderErrors.set(0)
+        lastEncoderError = ""
+        _broadcastState.value = BroadcastState.Preparing("Initializing hardware H.264/AAC encoders…")
 
         streamThread = Thread({
             runBroadcastLoop(settings, format, hasMicPermission)
@@ -317,10 +378,52 @@ class LiveBroadcastEngine(
     private data class EncoderConfig(
         val codec: MediaCodec,
         val name: String,
+        val useInputImage: Boolean,
         val semiPlanar: Boolean,
         val stride: Int,
         val sliceHeight: Int,
         val colorFormatLabel: String,
+    )
+
+    private fun buildDiagnosticsSnapshot(
+        mediaStage: MediaStage,
+        spsSize: Int,
+        ppsSize: Int,
+        profileLevel: String,
+        encoderInfo: String,
+    ): BroadcastDiagnostics = BroadcastDiagnostics(
+        connectionStage = rtmpClient.connectionStage,
+        publishStage = rtmpClient.publishStage,
+        mediaStage = mediaStage,
+        screenFramesCaptured = screenFramesCaptured.get(),
+        screenCaptureErrors = screenCaptureErrors.get(),
+        cameraFramesCaptured = cameraFramesCaptured.get(),
+        framesQueuedToEncoder = framesQueuedToEncoder.get(),
+        encodedFrames = encodedFrames.get(),
+        videoPacketsSent = rtmpClient.videoPacketsSent.get(),
+        audioPacketsSent = rtmpClient.audioPacketsSent.get(),
+        keyframesSent = rtmpClient.keyframesSent.get(),
+        droppedFrames = droppedFrames.get(),
+        skippedEmptyTags = skippedEmptyTags.get(),
+        videoBytesSent = rtmpClient.videoBytesSent.get(),
+        audioBytesSent = rtmpClient.audioBytesSent.get(),
+        totalBytesSent = rtmpClient.totalBytesSent,
+        avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
+        aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
+        spsSizeBytes = spsSize,
+        ppsSizeBytes = ppsSize,
+        avcProfileLevel = profileLevel,
+        lastVideoTimestampMs = rtmpClient.lastVideoTimestampMs,
+        lastAudioTimestampMs = rtmpClient.lastAudioTimestampMs,
+        pingsAnswered = rtmpClient.pingsAnswered.get(),
+        acksSent = rtmpClient.acksSent.get(),
+        serverWindowAckSize = rtmpClient.serverWindowAckSize,
+        serverChunkSize = rtmpClient.serverChunkSize,
+        encoderInfo = encoderInfo,
+        encoderErrors = encoderErrors.get(),
+        lastEncoderError = lastEncoderError,
+        rtmpFailures = rtmpClient.rtmpFailures.get(),
+        lastRtmpError = rtmpClient.lastRtmpError,
     )
 
     private fun executeSingleBroadcastSession(
@@ -330,10 +433,16 @@ class LiveBroadcastEngine(
     ): Exception? {
         val wantAudio = settings.audioEnabled && hasMicPermission
         val endpoint = settings.serverUrl.trim()
+        var cachedSps: ByteArray? = null
+        var cachedPps: ByteArray? = null
+        var profileLevel = ""
+        var encoderSummary = ""
+        var curMediaStage = MediaStage.IDLE
         try {
             val parsed = RtmpClient.parseUrl(endpoint, settings.streamKey)
+            val endpointLabel = "${parsed.host}:${parsed.port}/${parsed.app}"
 
-            // 1. Configure hardware H.264 encoder first so we know exact codec/stride/sliceHeight
+            // 1. Configure hardware H.264 encoder first so we know exact codec/color-format/stride
             val encCfg = createAvcEncoder(
                 width = format.width,
                 height = format.height,
@@ -343,14 +452,17 @@ class LiveBroadcastEngine(
             val encoder = encCfg.codec
             videoEncoder = encoder
             encoder.start()
-            val encoderSummary = "${encCfg.name} • ${encCfg.colorFormatLabel} (${encCfg.stride}×${encCfg.sliceHeight})"
+            encoderSummary = "${encCfg.name} • ${encCfg.colorFormatLabel} (${encCfg.stride}×${encCfg.sliceHeight})"
             onLog(
                 LogLevel.INFO,
                 "H.264 encoder ready: ${format.width}×${format.height}@${settings.fps}fps ${settings.videoBitrateKbps}kbps [$encoderSummary].",
             )
 
-            // 2. Connect to real RTMP/RTMPS endpoint and await NetStream.Publish.Start
-            _broadcastState.value = BroadcastState.Connecting("${parsed.host}:${parsed.port}")
+            // 2. Connect to real RTMP/RTMPS endpoint — separate Connecting vs Publishing states
+            _broadcastState.value = BroadcastState.Connecting(
+                endpoint = endpointLabel,
+                diagnostics = buildDiagnosticsSnapshot(MediaStage.IDLE, 0, 0, "", encoderSummary),
+            )
             rtmpClient.connectAndPublish(
                 serverUrl = settings.serverUrl,
                 streamKey = settings.streamKey,
@@ -360,6 +472,22 @@ class LiveBroadcastEngine(
                 videoBitrateKbps = settings.videoBitrateKbps,
                 audioBitrateKbps = settings.audioBitrateKbps,
                 hasAudio = wantAudio,
+                onStageChanged = { connStage, pubStage ->
+                    val snap = buildDiagnosticsSnapshot(MediaStage.IDLE, 0, 0, "", encoderSummary)
+                        .copy(connectionStage = connStage, publishStage = pubStage)
+                    if (pubStage == PublishStage.PUBLISH_START) {
+                        _broadcastState.value = BroadcastState.Publishing(
+                            endpoint = endpointLabel,
+                            detail = "Publish.Start received — awaiting screen/camera frames, SPS/PPS & first IDR…",
+                            diagnostics = snap.copy(mediaStage = MediaStage.WAITING_SPS_PPS),
+                        )
+                    } else if (connStage != ConnectionStage.FAILED && pubStage != PublishStage.REJECTED) {
+                        _broadcastState.value = BroadcastState.Connecting(
+                            endpoint = endpointLabel,
+                            diagnostics = snap,
+                        )
+                    }
+                },
             )
 
             val startWallMs = System.currentTimeMillis()
@@ -373,21 +501,36 @@ class LiveBroadcastEngine(
                 onLog(LogLevel.WARN, "Microphone permission not granted — streaming video only.")
             }
 
-            // 4. Stay in Connecting("Verifying media packets…") until AVC Sequence Header + first IDR keyframe are REALLY sent!
-            _broadcastState.value = BroadcastState.Connecting("Sending H.264 SPS/PPS & first keyframe…")
+            // 4. Warn honestly if Screen Capture is enabled but no frames have arrived yet
+            if (_isScreenCaptureActive.value && screenFramesCaptured.get() == 0L) {
+                curMediaStage = MediaStage.WAITING_FRAMES
+                onLog(LogLevel.WARN, "Screen capture is active but 0 MediaProjection frames captured yet.")
+            } else {
+                curMediaStage = MediaStage.WAITING_SPS_PPS
+            }
+
+            _broadcastState.value = BroadcastState.Publishing(
+                endpoint = endpointLabel,
+                detail = if (curMediaStage == MediaStage.WAITING_FRAMES) {
+                    "Publish.Start OK — waiting for MediaProjection frames…"
+                } else {
+                    "Publish.Start OK — encoding H.264 SPS/PPS & waiting for IDR keyframe…"
+                },
+                diagnostics = buildDiagnosticsSnapshot(curMediaStage, 0, 0, "", encoderSummary),
+            )
 
             val frameIntervalNs = 1_000_000_000L / settings.fps.coerceIn(15, 60)
             var nextFrameNs = System.nanoTime()
-            var cachedSps: ByteArray? = null
-            var cachedPps: ByteArray? = null
             var avcHeaderSent = false
             var firstKeyframeSent = false
             var verifiedLive = false
             var lastVideoPtsMs = 0
+            var lastVideoPacketWallMs = startWallMs
+            var stallWarned = false
             val bufferInfo = MediaCodec.BufferInfo()
 
             var lastStatsMs = startWallMs
-            var lastStatsBytes = rtmpClient.totalBytesSent
+            var lastStatsVideoBytes = rtmpClient.videoBytesSent.get() + rtmpClient.audioBytesSent.get()
             var lastStatsFrames = 0L
 
             fun trySendAvcHeader(vararg candidateBuffers: ByteArray?) {
@@ -399,13 +542,27 @@ class LiveBroadcastEngine(
                 val pps = cachedPps
                 if (sps != null && pps != null) {
                     val seqHeader = FlvMuxerHelper.buildAvcSequenceHeader(sps, pps)
+                    val validationErr = FlvMuxerHelper.validateAvcSequenceHeader(seqHeader)
+                    if (validationErr != null) {
+                        encoderErrors.incrementAndGet()
+                        lastEncoderError = validationErr
+                        onLog(LogLevel.ERROR, "Invalid AVC sequence header blocked: $validationErr")
+                        return
+                    }
+                    profileLevel = FlvMuxerHelper.describeSpsProfileLevel(sps)
                     rtmpClient.sendAvcSequenceHeader(seqHeader)
                     avcHeaderSent = true
+                    curMediaStage = MediaStage.WAITING_IDR
                     onLog(
                         LogLevel.OK,
-                        "Stage 5/5: AVC Sequence Header sent (SPS=${sps.size}B, PPS=${pps.size}B, profile=0x${(sps[1].toInt() and 0xFF).toString(16)}).",
+                        "Stage 5/5: Validated AVC Sequence Header sent (SPS=${sps.size}B, PPS=${pps.size}B, $profileLevel).",
                     )
-                    // Request an immediate IDR sync frame so ingest starts decoding right away
+                    _broadcastState.value = BroadcastState.Publishing(
+                        endpoint = endpointLabel,
+                        detail = "AVC Sequence Header sent ($profileLevel) — awaiting first IDR keyframe…",
+                        diagnostics = buildDiagnosticsSnapshot(curMediaStage, sps.size, pps.size, profileLevel, encoderSummary),
+                    )
+                    // Request an immediate IDR sync frame so ingest starts decoding immediately
                     runCatching {
                         val bundle = android.os.Bundle().apply {
                             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
@@ -418,10 +575,11 @@ class LiveBroadcastEngine(
             while (running.get() && rtmpClient.isConnected) {
                 rtmpClient.disconnectError?.let { throw it }
 
-                // Fail honestly if encoder never produces SPS/PPS + first keyframe within 6 seconds
-                if (!verifiedLive && System.currentTimeMillis() - startWallMs > 6_500L) {
+                // Fail honestly if encoder never produces SPS/PPS + first valid IDR keyframe within 8 seconds
+                if (!verifiedLive && System.currentTimeMillis() - startWallMs > 8_000L) {
+                    curMediaStage = MediaStage.FAILED
                     throw RtmpException(
-                        "Timed out verifying H.264 stream (avcHeaderSent=$avcHeaderSent, firstKeyframeSent=$firstKeyframeSent, encoder=${encCfg.name}).",
+                        "Media verification timeout after Publish.Start (screenFrames=${screenFramesCaptured.get()}, queued=${framesQueuedToEncoder.get()}, encoded=${encodedFrames.get()}, avcHeaderSent=$avcHeaderSent, firstKeyframeSent=$firstKeyframeSent, encoder=${encCfg.name}).",
                     )
                 }
 
@@ -449,29 +607,63 @@ class LiveBroadcastEngine(
                     sourceTransform = currentTransform,
                     layers = currentLayers,
                 )
-                val yuv = compositor.bitmapToYuv420(
-                    bitmap = composited,
-                    semiPlanar = encCfg.semiPlanar,
-                    stride = encCfg.stride,
-                    sliceHeight = encCfg.sliceHeight,
-                )
                 val ptsUs = (System.nanoTime() - mediaOriginNano) / 1000L
 
-                val inIndex = encoder.dequeueInputBuffer(10_000)
+                val inIndex = try {
+                    encoder.dequeueInputBuffer(10_000)
+                } catch (e: Exception) {
+                    encoderErrors.incrementAndGet()
+                    lastEncoderError = e.message ?: e::class.simpleName ?: "dequeueInputBuffer failed"
+                    throw RtmpException("H.264 encoder input failure: $lastEncoderError", e)
+                }
+
                 if (inIndex >= 0) {
-                    val inBuf = encoder.getInputBuffer(inIndex)
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        val copyLen = minOf(inBuf.capacity(), yuv.size)
-                        inBuf.put(yuv, 0, copyLen)
-                        encoder.queueInputBuffer(inIndex, 0, copyLen, ptsUs, 0)
+                    var queued = false
+                    if (encCfg.useInputImage) {
+                        val img = runCatching { encoder.getInputImage(inIndex) }.getOrNull()
+                        if (img != null && img.planes.size >= 3) {
+                            val totalBytes = compositor.fillYuv420ImagePlanes(composited, img)
+                            encoder.queueInputBuffer(inIndex, 0, totalBytes, ptsUs, 0)
+                            queued = true
+                        }
+                    }
+                    if (!queued) {
+                        val inBuf = encoder.getInputBuffer(inIndex)
+                        if (inBuf != null) {
+                            val yuv = compositor.bitmapToYuv420(
+                                bitmap = composited,
+                                semiPlanar = encCfg.semiPlanar,
+                                stride = encCfg.stride,
+                                sliceHeight = encCfg.sliceHeight,
+                            )
+                            if (inBuf.capacity() < yuv.size) {
+                                encoderErrors.incrementAndGet()
+                                lastEncoderError = "Input buffer capacity ${inBuf.capacity()}B < YUV frame ${yuv.size}B"
+                                throw RtmpException("Encoder buffer mismatch: $lastEncoderError", isRetryable = false)
+                            }
+                            inBuf.clear()
+                            inBuf.put(yuv, 0, yuv.size)
+                            encoder.queueInputBuffer(inIndex, 0, yuv.size, ptsUs, 0)
+                            queued = true
+                        }
+                    }
+                    if (queued) {
+                        framesQueuedToEncoder.incrementAndGet()
+                    } else {
+                        droppedFrames.incrementAndGet()
                     }
                 } else {
                     droppedFrames.incrementAndGet()
                 }
 
                 while (running.get() && rtmpClient.isConnected) {
-                    val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 0)
+                    val outIndex = try {
+                        encoder.dequeueOutputBuffer(bufferInfo, 0)
+                    } catch (e: Exception) {
+                        encoderErrors.incrementAndGet()
+                        lastEncoderError = e.message ?: e::class.simpleName ?: "dequeueOutputBuffer failed"
+                        throw RtmpException("H.264 encoder output failure: $lastEncoderError", e)
+                    }
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val fmt = encoder.outputFormat
@@ -489,27 +681,50 @@ class LiveBroadcastEngine(
                                 outBuf.get(data)
                                 val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                                 if (isConfig) {
-                                    // Many Qualcomm/MediaTek codecs deliver SPS/PPS inside CODEC_CONFIG!
+                                    // Many Qualcomm/MediaTek codecs deliver SPS/PPS inside CODEC_CONFIG
                                     trySendAvcHeader(data)
                                 } else {
-                                    // Some encoders embed inline SPS/PPS inside the first keyframe
+                                    encodedFrames.incrementAndGet()
                                     if (!avcHeaderSent) trySendAvcHeader(data)
                                     if (avcHeaderSent) {
                                         val hintKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                                         val built = FlvMuxerHelper.buildAvcVideoTag(data, hintKey)
-                                        if (built != null) {
+                                        if (built == null) {
+                                            skippedEmptyTags.incrementAndGet()
+                                        } else {
                                             val (tag, isKey) = built
-                                            // Wait for an actual IDR keyframe as the very first frame sent to Facebook Live
-                                            if (firstKeyframeSent || isKey) {
+                                            val tagErr = FlvMuxerHelper.validateAvcVideoTag(tag, requireKeyframe = !firstKeyframeSent)
+                                            if (tagErr != null) {
+                                                // If waiting for first keyframe and got a P-frame, simply wait for IDR
+                                                if (!firstKeyframeSent && !isKey) {
+                                                    skippedEmptyTags.incrementAndGet()
+                                                } else {
+                                                    encoderErrors.incrementAndGet()
+                                                    lastEncoderError = tagErr
+                                                    onLog(LogLevel.WARN, "Dropped malformed AVC tag: $tagErr")
+                                                }
+                                            } else if (firstKeyframeSent || isKey) {
                                                 val rawTsMs = ((bufferInfo.presentationTimeUs / 1000L).toInt()).coerceAtLeast(0)
                                                 val tsMs = if (rawTsMs < lastVideoPtsMs) lastVideoPtsMs else rawTsMs
                                                 lastVideoPtsMs = tsMs
                                                 rtmpClient.sendVideoPacket(tag, tsMs, isKey)
                                                 framesSent.incrementAndGet()
+                                                lastVideoPacketWallMs = System.currentTimeMillis()
+                                                stallWarned = false
+                                                curMediaStage = MediaStage.TRANSMITTING
                                                 if (!firstKeyframeSent && isKey) {
                                                     firstKeyframeSent = true
                                                     verifiedLive = true
-                                                    onLog(LogLevel.OK, "Verified: First IDR keyframe (${tag.size}B) transmitted — stream is LIVE.")
+                                                    val srcNote = when {
+                                                        _isScreenCaptureActive.value -> "screenFrames=${screenFramesCaptured.get()}"
+                                                        useCameraFrame -> "camFrames=${cameraFramesCaptured.get()}"
+                                                        useImageFrame -> "localImage"
+                                                        else -> "standbyCanvas"
+                                                    }
+                                                    onLog(
+                                                        LogLevel.OK,
+                                                        "Verified media TX: First valid IDR keyframe (${tag.size}B, ts=${tsMs}ms, $srcNote) sent over socket — entering LIVE.",
+                                                    )
                                                 }
                                             }
                                         }
@@ -523,32 +738,58 @@ class LiveBroadcastEngine(
                 }
 
                 val nowMs = System.currentTimeMillis()
-                if (verifiedLive && nowMs - lastStatsMs >= 500L) {
-                    val elapsedSec = ((nowMs - lastStatsMs) / 1000f).coerceAtLeast(0.1f)
-                    val curBytes = rtmpClient.totalBytesSent
-                    val curFrames = framesSent.get()
-                    val kbps = (((curBytes - lastStatsBytes) * 8f) / 1000f / elapsedSec).toInt()
-                    val actualFps = (curFrames - lastStatsFrames) / elapsedSec
-                    _broadcastState.value = BroadcastState.Live(
-                        endpoint = "${parsed.host}:${parsed.port}/${parsed.app}",
-                        startedAtMs = startWallMs,
-                        uptimeSec = (nowMs - startWallMs) / 1000L,
-                        actualFps = actualFps,
-                        bitrateKbps = kbps,
-                        framesSent = curFrames,
-                        droppedFrames = droppedFrames.get(),
-                        bytesSent = curBytes,
-                        audioActive = audioStarted && !currentMicMuted,
-                        audioPacketsSent = rtmpClient.audioPacketsSent.get(),
-                        keyframesSent = rtmpClient.keyframesSent.get(),
-                        avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
-                        aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
-                        pingsAnswered = rtmpClient.pingsAnswered.get(),
-                        encoderInfo = encoderSummary,
-                    )
+                if (verifiedLive && nowMs - lastVideoPacketWallMs > 5_000L) {
+                    curMediaStage = MediaStage.STALLED
+                    if (!stallWarned) {
+                        stallWarned = true
+                        onLog(LogLevel.WARN, "No video packets transmitted in >5s — stream marked STALLED.")
+                    }
+                }
+
+                if (nowMs - lastStatsMs >= 500L) {
+                    val spsSize = cachedSps?.size ?: 0
+                    val ppsSize = cachedPps?.size ?: 0
+                    val diag = buildDiagnosticsSnapshot(curMediaStage, spsSize, ppsSize, profileLevel, encoderSummary)
+                    if (verifiedLive) {
+                        val elapsedSec = ((nowMs - lastStatsMs) / 1000f).coerceAtLeast(0.1f)
+                        val curMediaBytes = rtmpClient.videoBytesSent.get() + rtmpClient.audioBytesSent.get()
+                        val curFrames = framesSent.get()
+                        val kbps = (((curMediaBytes - lastStatsVideoBytes) * 8f) / 1000f / elapsedSec).toInt().coerceAtLeast(0)
+                        val actualFps = (curFrames - lastStatsFrames) / elapsedSec
+                        _broadcastState.value = BroadcastState.Live(
+                            endpoint = endpointLabel,
+                            startedAtMs = startWallMs,
+                            uptimeSec = (nowMs - startWallMs) / 1000L,
+                            actualFps = actualFps,
+                            bitrateKbps = kbps,
+                            framesSent = curFrames,
+                            droppedFrames = droppedFrames.get(),
+                            bytesSent = curMediaBytes,
+                            audioActive = audioStarted && !currentMicMuted,
+                            audioPacketsSent = rtmpClient.audioPacketsSent.get(),
+                            keyframesSent = rtmpClient.keyframesSent.get(),
+                            avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
+                            aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
+                            pingsAnswered = rtmpClient.pingsAnswered.get(),
+                            encoderInfo = encoderSummary,
+                            diagnostics = diag,
+                        )
+                        lastStatsVideoBytes = curMediaBytes
+                        lastStatsFrames = curFrames
+                    } else {
+                        val detail = when {
+                            _isScreenCaptureActive.value && screenFramesCaptured.get() == 0L ->
+                                "Publish.Start OK — waiting for MediaProjection screen frames…"
+                            !avcHeaderSent -> "Publish.Start OK — waiting for H.264 SPS/PPS header…"
+                            else -> "AVC header sent — waiting for first valid IDR keyframe…"
+                        }
+                        _broadcastState.value = BroadcastState.Publishing(
+                            endpoint = endpointLabel,
+                            detail = detail,
+                            diagnostics = diag,
+                        )
+                    }
                     lastStatsMs = nowMs
-                    lastStatsBytes = curBytes
-                    lastStatsFrames = curFrames
                 }
             }
             rtmpClient.disconnectError?.let { return it }
@@ -556,6 +797,22 @@ class LiveBroadcastEngine(
         } catch (_: InterruptedException) {
             return null
         } catch (e: Exception) {
+            val diag = buildDiagnosticsSnapshot(
+                mediaStage = MediaStage.FAILED,
+                spsSize = cachedSps?.size ?: 0,
+                ppsSize = cachedPps?.size ?: 0,
+                profileLevel = profileLevel,
+                encoderInfo = encoderSummary,
+            )
+            _broadcastState.value = BroadcastState.Error(
+                summary = if (rtmpClient.publishStage == PublishStage.PUBLISH_START) {
+                    "Media transmission failed"
+                } else {
+                    "RTMP publish failed"
+                },
+                details = e.message ?: e::class.simpleName ?: "Unknown streaming error",
+                diagnostics = diag,
+            )
             return e
         } finally {
             rtmpClient.close()
@@ -574,7 +831,13 @@ class LiveBroadcastEngine(
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val mime = MediaFormat.MIMETYPE_VIDEO_AVC
 
-        data class Candidate(val name: String, val format: Int, val semiPlanar: Boolean, val label: String)
+        data class Candidate(
+            val name: String,
+            val format: Int,
+            val useInputImage: Boolean,
+            val semiPlanar: Boolean,
+            val label: String,
+        )
         val candidates = mutableListOf<Candidate>()
 
         for (info in codecList.codecInfos) {
@@ -582,19 +845,46 @@ class LiveBroadcastEngine(
             if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
             val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
             val supported = caps.colorFormats
+            // Prefer COLOR_FormatYUV420Flexible with getInputImage() for broadest hardware compatibility
+            if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)) {
+                candidates += Candidate(
+                    name = info.name,
+                    format = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
+                    useInputImage = true,
+                    semiPlanar = true,
+                    label = "YUV420Flex",
+                )
+            }
             if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)) {
-                candidates += Candidate(info.name, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar, true, "NV12")
+                candidates += Candidate(
+                    name = info.name,
+                    format = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar,
+                    useInputImage = false,
+                    semiPlanar = true,
+                    label = "NV12",
+                )
             }
             if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)) {
-                candidates += Candidate(info.name, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar, false, "I420")
+                candidates += Candidate(
+                    name = info.name,
+                    format = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar,
+                    useInputImage = false,
+                    semiPlanar = false,
+                    label = "I420",
+                )
             }
         }
 
         // Prefer hardware encoders first, then software c2.android/OMX.google fallback
-        val sorted = candidates.sortedBy { c ->
-            val lower = c.name.lowercase()
-            if (lower.startsWith("omx.google") || lower.startsWith("c2.android")) 1 else 0
-        }
+        val sorted = candidates.sortedWith(
+            compareBy<Candidate>(
+                { c ->
+                    val lower = c.name.lowercase()
+                    if (lower.startsWith("omx.google") || lower.startsWith("c2.android")) 1 else 0
+                },
+                { c -> if (c.useInputImage) 0 else 1 },
+            ),
+        )
 
         var lastError: Exception? = null
         for (candidate in sorted) {
@@ -611,7 +901,7 @@ class LiveBroadcastEngine(
                 try {
                     codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 } catch (_: Exception) {
-                    // Fallback without explicit CBR flag for codecs that only support VBR
+                    // Fallback to VBR for codecs that reject CBR
                     mediaFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                     codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 }
@@ -630,6 +920,7 @@ class LiveBroadcastEngine(
                 return EncoderConfig(
                     codec = codec,
                     name = candidate.name,
+                    useInputImage = candidate.useInputImage,
                     semiPlanar = candidate.semiPlanar,
                     stride = stride,
                     sliceHeight = sliceHeight,
@@ -637,6 +928,8 @@ class LiveBroadcastEngine(
                 )
             } catch (e: Exception) {
                 lastError = e
+                encoderErrors.incrementAndGet()
+                lastEncoderError = "${candidate.name}: ${e.message ?: e::class.simpleName}"
                 runCatching { codec?.release() }
             }
         }

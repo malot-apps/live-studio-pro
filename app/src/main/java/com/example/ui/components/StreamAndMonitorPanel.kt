@@ -53,11 +53,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.model.BroadcastDiagnostics
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
 import com.example.model.ConnectionProbeResult
+import com.example.model.ConnectionStage
 import com.example.model.LogLevel
+import com.example.model.MediaStage
 import com.example.model.ProbeStatus
+import com.example.model.PublishStage
 import com.example.model.RtmpSettings
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurfaceHigh
@@ -285,9 +289,20 @@ fun StreamPanel(
             }
         }
 
-        // Live Connection Telemetry Grid
+        // Live Pipeline Stages & Diagnostics Grid
         item {
             val live = broadcastState as? BroadcastState.Live
+            val diag: BroadcastDiagnostics? = when (broadcastState) {
+                is BroadcastState.Connecting -> broadcastState.diagnostics
+                is BroadcastState.Publishing -> broadcastState.diagnostics
+                is BroadcastState.Live -> broadcastState.diagnostics
+                is BroadcastState.Error -> broadcastState.diagnostics
+                else -> null
+            }
+            val connStage = diag?.connectionStage ?: ConnectionStage.DISCONNECTED
+            val pubStage = diag?.publishStage ?: PublishStage.NOT_STARTED
+            val mediaStage = diag?.mediaStage ?: MediaStage.IDLE
+
             Surface(
                 color = ConsoleSurfaceHigh,
                 shape = RoundedCornerShape(12.dp),
@@ -297,80 +312,141 @@ fun StreamPanel(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("CONNECTION TELEMETRY", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                    Text("PIPELINE STAGES & DIAGNOSTICS", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+
+                    // 3 Separate Stage Pills: Connection | Publish | Media
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile(
+                            label = "CONNECTION",
+                            value = connStage.label,
+                            modifier = Modifier.weight(1f),
+                            valueColor = when (connStage) {
+                                ConnectionStage.CONNECTED -> SignalEmerald
+                                ConnectionStage.FAILED -> TallyLive
+                                ConnectionStage.DISCONNECTED -> StudioTextSecondary
+                                else -> SignalAmber
+                            },
+                        )
+                        TelemetryTile(
+                            label = "PUBLISH",
+                            value = pubStage.label,
+                            modifier = Modifier.weight(1f),
+                            valueColor = when (pubStage) {
+                                PublishStage.PUBLISH_START -> SignalEmerald
+                                PublishStage.REJECTED -> TallyLive
+                                PublishStage.NOT_STARTED -> StudioTextSecondary
+                                else -> SignalAmber
+                            },
+                        )
+                        TelemetryTile(
+                            label = "MEDIA TX",
+                            value = mediaStage.label,
+                            modifier = Modifier.weight(1f),
+                            valueColor = when (mediaStage) {
+                                MediaStage.TRANSMITTING -> SignalEmerald
+                                MediaStage.FAILED, MediaStage.STALLED -> TallyLive
+                                MediaStage.IDLE -> StudioTextSecondary
+                                else -> SignalAmber
+                            },
+                        )
+                    }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TelemetryTile("BITRATE", if (live != null) "${live.bitrateKbps} kbps" else "—", Modifier.weight(1f))
                         TelemetryTile("FPS", if (live != null) String.format(Locale.US, "%.1f", live.actualFps) else "—", Modifier.weight(1f))
-                        TelemetryTile("DROPPED", if (live != null) "${live.droppedFrames}" else "0", Modifier.weight(1f))
+                        TelemetryTile("DROPPED", "${diag?.droppedFrames ?: 0}", Modifier.weight(1f))
                     }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        TelemetryTile("FRAMES", if (live != null) "${live.framesSent}" else "0", Modifier.weight(1f))
-                        TelemetryTile("SENT", if (live != null) formatBytes(live.bytesSent) else "0 KB", Modifier.weight(1f))
-                        TelemetryTile(
-                            "AUDIO",
-                            when {
-                                live?.audioActive == true -> "AAC ON"
-                                rtmpSettings.audioEnabled -> "ARMED"
-                                else -> "MUTED"
-                            },
-                            Modifier.weight(1f),
-                        )
+                        TelemetryTile("CAPTURED", "${(diag?.screenFramesCaptured ?: 0) + (diag?.cameraFramesCaptured ?: 0)}", Modifier.weight(1f))
+                        TelemetryTile("ENCODED", "${diag?.encodedFrames ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("QUEUED", "${diag?.framesQueuedToEncoder ?: 0}", Modifier.weight(1f))
                     }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile("VIDEO PKTS", "${diag?.videoPacketsSent ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("KEYFRAMES", "${diag?.keyframesSent ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("AAC PKTS", "${diag?.audioPacketsSent ?: 0}", Modifier.weight(1f))
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile("VID BYTES", formatBytes(diag?.videoBytesSent ?: 0L), Modifier.weight(1f))
+                        TelemetryTile("AUD BYTES", formatBytes(diag?.audioBytesSent ?: 0L), Modifier.weight(1f))
+                        TelemetryTile("TOTAL TX", formatBytes(diag?.totalBytesSent ?: 0L), Modifier.weight(1f))
+                    }
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         TelemetryTile(
                             label = "AVC HDR",
                             value = when {
-                                live?.avcSeqHeaderSent == true -> "SENT"
-                                live != null -> "WAIT"
+                                diag?.avcSeqHeaderSent == true -> "SENT"
+                                diag != null -> "WAIT"
                                 else -> "—"
                             },
                             modifier = Modifier.weight(1f),
                             valueColor = when {
-                                live?.avcSeqHeaderSent == true -> SignalEmerald
-                                live != null -> SignalAmber
+                                diag?.avcSeqHeaderSent == true -> SignalEmerald
+                                diag != null -> SignalAmber
                                 else -> StudioTextPrimary
                             },
                         )
                         TelemetryTile(
-                            label = "KEYFRAMES",
-                            value = if (live != null) "${live.keyframesSent}" else "0",
+                            label = "AAC HDR",
+                            value = when {
+                                diag?.aacSeqHeaderSent == true -> "SENT"
+                                live?.audioActive == true -> "WAIT"
+                                else -> "OFF"
+                            },
                             modifier = Modifier.weight(1f),
+                            valueColor = if (diag?.aacSeqHeaderSent == true) SignalEmerald else StudioTextSecondary,
                         )
                         TelemetryTile(
-                            label = "AAC PKTS",
-                            value = if (live != null) "${live.audioPacketsSent}" else "0",
+                            label = "PINGS/ACKS",
+                            value = "${diag?.pingsAnswered ?: 0}/${diag?.acksSent ?: 0}",
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    if (live != null) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            TelemetryTile(
-                                label = "AAC HDR",
-                                value = when {
-                                    live.aacSeqHeaderSent -> "SENT"
-                                    live.audioActive -> "WAIT"
-                                    else -> "OFF"
-                                },
-                                modifier = Modifier.weight(1f),
-                                valueColor = if (live.aacSeqHeaderSent) SignalEmerald else StudioTextSecondary,
-                            )
-                            TelemetryTile(
-                                label = "PINGS",
-                                value = "${live.pingsAnswered}",
-                                modifier = Modifier.weight(1f),
-                            )
-                            TelemetryTile(
-                                label = "STATUS",
-                                value = "VERIFIED",
-                                modifier = Modifier.weight(1f),
-                                valueColor = SignalEmerald,
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile("ENC ERRS", "${diag?.encoderErrors ?: 0}", Modifier.weight(1f), valueColor = if ((diag?.encoderErrors ?: 0) > 0) TallyLive else StudioTextPrimary)
+                        TelemetryTile("RTMP FAILS", "${diag?.rtmpFailures ?: 0}", Modifier.weight(1f), valueColor = if ((diag?.rtmpFailures ?: 0) > 0) TallyLive else StudioTextPrimary)
+                        TelemetryTile("LAST TS ms", "${diag?.lastVideoTimestampMs ?: 0}/${diag?.lastAudioTimestampMs ?: 0}", Modifier.weight(1f))
+                    }
+
+                    if (diag != null) {
+                        if (diag.spsSizeBytes > 0 || diag.ppsSizeBytes > 0) {
+                            Text(
+                                text = "H.264 Config: SPS=${diag.spsSizeBytes}B, PPS=${diag.ppsSizeBytes}B, ${diag.avcProfileLevel} • Skipped=${diag.skippedEmptyTags}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = SignalEmerald,
                             )
                         }
-                        if (live.encoderInfo.isNotBlank()) {
+                        if (diag.screenCaptureErrors > 0) {
                             Text(
-                                text = "Encoder: ${live.encoderInfo}",
+                                text = "Screen capture errors: ${diag.screenCaptureErrors}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TallyLive,
+                            )
+                        }
+                        if (diag.encoderInfo.isNotBlank()) {
+                            Text(
+                                text = "Encoder: ${diag.encoderInfo}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = StudioTextSecondary,
+                            )
+                        }
+                        if (diag.lastEncoderError.isNotBlank()) {
+                            Text(
+                                text = "Last encoder error: ${diag.lastEncoderError}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TallyLive,
+                            )
+                        }
+                        if (diag.lastRtmpError.isNotBlank()) {
+                            Text(
+                                text = "Last RTMP error: ${diag.lastRtmpError}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TallyLive,
                             )
                         }
                     }

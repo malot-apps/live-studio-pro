@@ -1,10 +1,15 @@
 package com.example
 
+import android.graphics.Bitmap
+import androidx.test.core.app.ApplicationProvider
 import com.example.broadcast.Amf0
 import com.example.broadcast.FlvMuxerHelper
+import com.example.broadcast.FrameCompositor
 import com.example.broadcast.RtmpClient
 import com.example.broadcast.RtmpException
+import com.example.model.ConnectionStage
 import com.example.model.FacebookInputType
+import com.example.model.PublishStage
 import com.example.util.FacebookEmbedParser
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -109,13 +114,19 @@ class LiveStudioCoreTest {
         assertEquals(0x67, pair.sps!![0].toInt() and 0xFF)
         assertEquals(0x68, pair.pps!![0].toInt() and 0xFF)
 
-        val seq = FlvMuxerHelper.buildAvcSequenceHeader(pair.sps!!, pair.pps!!)
+        val seq = FlvMuxerHelper.buildAvcSequenceHeader(requireNotNull(pair.sps), requireNotNull(pair.pps))
         assertEquals(0x17, seq[0].toInt() and 0xFF) // keyframe + AVC
         assertEquals(0x00, seq[1].toInt() and 0xFF) // sequence header
         assertEquals(0x01, seq[5].toInt() and 0xFF) // config version
         assertEquals(0x42, seq[6].toInt() and 0xFF) // profile
         assertEquals(0xC0, seq[7].toInt() and 0xFF) // profile compatibility
         assertEquals(0x1F, seq[8].toInt() and 0xFF) // level
+        assertNull(FlvMuxerHelper.validateAvcSequenceHeader(seq))
+        assertEquals("0x42 / L3.1", FlvMuxerHelper.describeSpsProfileLevel(requireNotNull(pair.sps)))
+
+        // Corrupted packet type must fail validation
+        val badSeq = seq.copyOf().also { it[1] = 0x01 }
+        assertNotNull(FlvMuxerHelper.validateAvcSequenceHeader(badSeq))
     }
 
     @Test
@@ -144,6 +155,38 @@ class LiveStudioCoreTest {
             0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C,
         )
         assertNull(FlvMuxerHelper.buildAvcVideoTag(nonSliceOnly, hintKeyframe = true))
+        assertNull(FlvMuxerHelper.validateAvcVideoTag(tag, requireKeyframe = true))
+        assertEquals(listOf(9, 7, 8, 12, 5), FlvMuxerHelper.extractNalTypes(mixedAccessUnit))
+
+        // Corrupt AVCC length prefix -> validator must reject
+        val badLen = tag.copyOf().also { it[8] = 0x7F }
+        assertNotNull(FlvMuxerHelper.validateAvcVideoTag(badLen))
+
+        // Non-IDR P-frame fails when requireKeyframe = true
+        val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x02, 0x03)
+        val pTag = requireNotNull(FlvMuxerHelper.buildAvcVideoTag(pFrame, hintKeyframe = false))
+        assertFalse(pTag.second)
+        assertNull(FlvMuxerHelper.validateAvcVideoTag(pTag.first, requireKeyframe = false))
+        assertNotNull(FlvMuxerHelper.validateAvcVideoTag(pTag.first, requireKeyframe = true))
+    }
+
+    @Test
+    fun `FrameCompositor bitmapToYuv420 handles padded and odd stride or sliceHeight safely`() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val compositor = FrameCompositor(ctx)
+        val bmp = Bitmap.createBitmap(16, 12, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(android.graphics.Color.CYAN)
+
+        val nv12 = compositor.bitmapToYuv420(bmp, semiPlanar = true, stride = 32, sliceHeight = 13)
+        // y=32*13=416, uvHeight=(13+1)/2=7, uv=32*7=224 -> 640 bytes
+        assertEquals(640, nv12.size)
+
+        val i420 = compositor.bitmapToYuv420(bmp, semiPlanar = false, stride = 33, sliceHeight = 13)
+        // y=33*13=429, uvStride=17, uvHeight=7, uv=2*17*7=238 -> 667 bytes
+        assertEquals(667, i420.size)
+
+        bmp.recycle()
+        compositor.release()
     }
 
     @Test
@@ -177,12 +220,16 @@ class LiveStudioCoreTest {
         val receivedMetaOnCsid4 = AtomicBoolean(false)
         val receivedAvcSeq = AtomicBoolean(false)
         val receivedAacSeq = AtomicBoolean(false)
+        val receivedFcUnpublish = CountDownLatch(1)
         val receivedPong = CountDownLatch(1)
+        val receivedAckSeq = AtomicInteger(-1)
+        val ackLatch = CountDownLatch(1)
         val videoTimestamps = mutableListOf<Int>()
         val audioTimestamps = mutableListOf<Int>()
         val serverErr = AtomicReference<Throwable?>(null)
         val mediaDone = CountDownLatch(1)
         val mediaPacketsCount = AtomicInteger(0)
+        val stageTransitions = mutableListOf<Pair<ConnectionStage, PublishStage>>()
 
         val serverThread = Thread {
             try {
@@ -215,17 +262,31 @@ class LiveStudioCoreTest {
                     val chunks = mutableMapOf<Int, ChunkAcc>()
 
                     fun writeRtmp(csid: Int, typeId: Int, streamId: Int, payload: ByteArray) {
-                        out.write(csid and 0x3F)
-                        out.write(0); out.write(0); out.write(0)
-                        out.write((payload.size shr 16) and 0xFF)
-                        out.write((payload.size shr 8) and 0xFF)
-                        out.write(payload.size and 0xFF)
-                        out.write(typeId and 0xFF)
-                        out.write(streamId and 0xFF)
-                        out.write((streamId shr 8) and 0xFF)
-                        out.write((streamId shr 16) and 0xFF)
-                        out.write((streamId shr 24) and 0xFF)
-                        out.write(payload)
+                        var offset = 0
+                        var first = true
+                        while (offset < payload.size || (first && payload.isEmpty())) {
+                            if (first) {
+                                out.write(csid and 0x3F)
+                                out.write(0); out.write(0); out.write(0)
+                                out.write((payload.size shr 16) and 0xFF)
+                                out.write((payload.size shr 8) and 0xFF)
+                                out.write(payload.size and 0xFF)
+                                out.write(typeId and 0xFF)
+                                out.write(streamId and 0xFF)
+                                out.write((streamId shr 8) and 0xFF)
+                                out.write((streamId shr 16) and 0xFF)
+                                out.write((streamId shr 24) and 0xFF)
+                                first = false
+                            } else {
+                                out.write(0xC0 or (csid and 0x3F))
+                            }
+                            val chunk = min(128, payload.size - offset)
+                            if (chunk > 0) {
+                                out.write(payload, offset, chunk)
+                                offset += chunk
+                            }
+                            if (payload.isEmpty()) break
+                        }
                         out.flush()
                     }
 
@@ -255,6 +316,12 @@ class LiveStudioCoreTest {
                                     clientChunkSize = ByteBuffer.wrap(payload).int
                                     receivedSetChunk.set(clientChunkSize == 4096)
                                 }
+                                3 -> { // Cumulative Acknowledgement from client
+                                    if (payload.size >= 4) {
+                                        receivedAckSeq.set(ByteBuffer.wrap(payload).int)
+                                        ackLatch.countDown()
+                                    }
+                                }
                                 5 -> { // WindowAckSize
                                     receivedWindowAck.set(ByteBuffer.wrap(payload).int == 2_500_000)
                                 }
@@ -273,6 +340,8 @@ class LiveStudioCoreTest {
                                             receivedConnectApp.set(props["app"] as? String)
                                             receivedConnectType.set(props["type"] as? String)
                                             receivedObjectEncoding.set(props["objectEncoding"] as? Double)
+                                            // Lower WindowAckSize to 1024 so client sends cumulative Ack quickly
+                                            writeRtmp(csid = 2, typeId = 5, streamId = 0, payload = ByteBuffer.allocate(4).putInt(1024).array())
                                             val resp = ByteArrayOutputStream().apply {
                                                 Amf0.writeString(this, "_result")
                                                 Amf0.writeNumber(this, tx)
@@ -298,10 +367,18 @@ class LiveStudioCoreTest {
                                                 Amf0.writeObject(this, mapOf("level" to "status", "code" to "NetStream.Publish.Start", "description" to "Started"))
                                             }.toByteArray()
                                             writeRtmp(csid = 3, typeId = 20, streamId = 1, payload = resp)
-                                            // Send PingRequest (6) right after Publish.Start
+                                            // Send PingRequest (6) and a >1024B status message to trigger cumulative Ack (3)
                                             val ping = byteArrayOf(0, 6, 0x11, 0x22, 0x33, 0x44)
                                             writeRtmp(csid = 2, typeId = 4, streamId = 0, payload = ping)
+                                            val largeInfo = ByteArrayOutputStream().apply {
+                                                Amf0.writeString(this, "onStatus")
+                                                Amf0.writeNumber(this, 0.0)
+                                                Amf0.writeNull(this)
+                                                Amf0.writeObject(this, mapOf("level" to "status", "code" to "NetStream.Info", "description" to "x".repeat(1100)))
+                                            }.toByteArray()
+                                            writeRtmp(csid = 3, typeId = 20, streamId = 1, payload = largeInfo)
                                         }
+                                        "FCUnpublish" -> receivedFcUnpublish.countDown()
                                         "deleteStream" -> break
                                     }
                                 }
@@ -347,21 +424,26 @@ class LiveStudioCoreTest {
                 videoBitrateKbps = 2500,
                 audioBitrateKbps = 128,
                 hasAudio = true,
+                onStageChanged = { c, p -> stageTransitions += c to p },
             )
 
             val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0xC0.toByte(), 0x1F)
             val pps = byteArrayOf(0, 0, 0, 1, 0x68, 0xCE.toByte(), 0x3C)
-            client.sendAvcSequenceHeader(FlvMuxerHelper.buildAvcSequenceHeader(sps, pps))
-            client.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(FlvMuxerHelper.buildDefaultAacLcConfig()))
+            val avcSeq = FlvMuxerHelper.buildAvcSequenceHeader(sps, pps)
+            val aacSeq = FlvMuxerHelper.buildAacSequenceHeader(FlvMuxerHelper.buildDefaultAacLcConfig())
+            client.sendAvcSequenceHeader(avcSeq)
+            client.sendAacSequenceHeader(aacSeq)
 
             val idrTag = FlvMuxerHelper.buildAvcVideoTag(byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x01), true)!!
             val pTag = FlvMuxerHelper.buildAvcVideoTag(byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x02), false)!!
+            val aacTag = FlvMuxerHelper.buildAacRawTag(byteArrayOf(0xDE.toByte(), 0xAD.toByte()))
             client.sendVideoPacket(idrTag.first, 100, idrTag.second)
             // Backward timestamp (50 < 100) must clamp to 100
             client.sendVideoPacket(pTag.first, 50, pTag.second)
-            client.sendAudioPacket(FlvMuxerHelper.buildAacRawTag(byteArrayOf(0xDE.toByte(), 0xAD.toByte())), 23)
+            client.sendAudioPacket(aacTag, 23)
 
             assertTrue("Expected PingResponse from background reader", receivedPong.await(3, TimeUnit.SECONDS))
+            assertTrue("Expected cumulative Ack from background reader", ackLatch.await(3, TimeUnit.SECONDS))
             assertTrue("Expected media packets on server", mediaDone.await(3, TimeUnit.SECONDS))
 
             assertTrue(client.avcSeqHeaderSent)
@@ -369,9 +451,20 @@ class LiveStudioCoreTest {
             assertEquals(2L, client.videoPacketsSent.get())
             assertEquals(1L, client.keyframesSent.get())
             assertEquals(1L, client.audioPacketsSent.get())
+            assertEquals((avcSeq.size + idrTag.first.size + pTag.first.size).toLong(), client.videoBytesSent.get())
+            assertEquals((aacSeq.size + aacTag.size).toLong(), client.audioBytesSent.get())
+            assertEquals(100, client.lastVideoTimestampMs)
+            assertEquals(23, client.lastAudioTimestampMs)
             assertTrue(client.pingsAnswered.get() >= 1L)
+            assertTrue(client.acksSent.get() >= 1L)
+            assertTrue(receivedAckSeq.get() > 1024)
+            assertEquals(ConnectionStage.CONNECTED, client.connectionStage)
+            assertEquals(PublishStage.PUBLISH_START, client.publishStage)
+            assertTrue(stageTransitions.contains(ConnectionStage.HANDSHAKE_OK to PublishStage.NOT_STARTED))
+            assertTrue(stageTransitions.contains(ConnectionStage.CONNECTED to PublishStage.PUBLISH_START))
         } finally {
             client.close()
+            assertTrue("Expected FCUnpublish before deleteStream", receivedFcUnpublish.await(3, TimeUnit.SECONDS))
             serverThread.join(3000)
         }
 
@@ -386,6 +479,123 @@ class LiveStudioCoreTest {
         assertTrue(receivedAacSeq.get())
         assertEquals(listOf(100, 100), videoTimestamps)
         assertEquals(listOf(23), audioTimestamps)
+    }
+
+    @Test
+    fun `RtmpClient redacts stream key from publish rejection error messages`() {
+        val secretKey = "FB-SECRET-99887766"
+        val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverErr = AtomicReference<Throwable?>(null)
+        val t = Thread {
+            try {
+                server.accept().use { sock ->
+                    val inp = BufferedInputStream(sock.getInputStream())
+                    val out = BufferedOutputStream(sock.getOutputStream())
+                    val c0 = inp.read()
+                    if (c0 != 0x03) error("Bad c0=$c0")
+                    val c1 = readExact(inp, 1536)
+                    val s1 = ByteArray(1536)
+                    out.write(0x03); out.write(s1); out.write(c1); out.flush()
+                    readExact(inp, 1536)
+
+                    fun writeCmd(streamId: Int, payload: ByteArray) {
+                        var offset = 0
+                        var first = true
+                        while (offset < payload.size) {
+                            if (first) {
+                                out.write(3)
+                                out.write(0); out.write(0); out.write(0)
+                                out.write((payload.size shr 16) and 0xFF)
+                                out.write((payload.size shr 8) and 0xFF)
+                                out.write(payload.size and 0xFF)
+                                out.write(20)
+                                out.write(streamId and 0xFF); out.write(0); out.write(0); out.write(0)
+                                first = false
+                            } else {
+                                out.write(0xC0 or 3)
+                            }
+                            val chunk = min(128, payload.size - offset)
+                            out.write(payload, offset, chunk)
+                            offset += chunk
+                        }
+                        out.flush()
+                    }
+                    var chunkSize = 128
+                    while (true) {
+                        val b0 = inp.read()
+                        if (b0 == -1) break
+                        val fmt = (b0 shr 6) and 0x03
+                        if (fmt != 0) error("Unexpected fmt=$fmt on b0=$b0")
+                        val hdr = readExact(inp, 11)
+                        val len = ((hdr[3].toInt() and 0xFF) shl 16) or ((hdr[4].toInt() and 0xFF) shl 8) or (hdr[5].toInt() and 0xFF)
+                        val type = hdr[6].toInt() and 0xFF
+                        val buf = ByteArrayOutputStream()
+                        while (buf.size() < len) {
+                            val chunk = readExact(inp, min(len - buf.size(), chunkSize))
+                            buf.write(chunk)
+                            if (buf.size() < len) inp.read()
+                        }
+                        val payload = buf.toByteArray()
+                        if (type == 1) chunkSize = ByteBuffer.wrap(payload).int
+                        if (type == 20) {
+                            val vals = Amf0.decodeAll(payload)
+                            val cmd = vals[0] as String
+                            val tx = (vals[1] as Number).toDouble()
+                            if (cmd == "connect") {
+                                val r = ByteArrayOutputStream().apply {
+                                    Amf0.writeString(this, "_result"); Amf0.writeNumber(this, tx)
+                                    Amf0.writeNull(this)
+                                    Amf0.writeObject(this, mapOf("code" to "NetConnection.Connect.Success"))
+                                }.toByteArray()
+                                writeCmd(0, r)
+                            } else if (cmd == "createStream") {
+                                val r = ByteArrayOutputStream().apply {
+                                    Amf0.writeString(this, "_result"); Amf0.writeNumber(this, tx)
+                                    Amf0.writeNull(this); Amf0.writeNumber(this, 1.0)
+                                }.toByteArray()
+                                writeCmd(0, r)
+                            } else if (cmd == "publish") {
+                                val r = ByteArrayOutputStream().apply {
+                                    Amf0.writeString(this, "onStatus"); Amf0.writeNumber(this, 0.0)
+                                    Amf0.writeNull(this)
+                                    Amf0.writeObject(this, mapOf(
+                                        "level" to "error",
+                                        "code" to "NetStream.Publish.BadName",
+                                        "description" to "Invalid key $secretKey rejected",
+                                    ))
+                                }.toByteArray()
+                                writeCmd(1, r)
+                                sock.soTimeout = 1000
+                                runCatching { while (inp.read() != -1) { /* drain */ } }
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                serverErr.set(e)
+            } finally {
+                runCatching { server.close() }
+            }
+        }
+        t.start()
+        val client = RtmpClient()
+        val err = try {
+            client.connectAndPublish("rtmp://127.0.0.1:$port/rtmp/", secretKey, 1280, 720, 30, 2500, 128, false)
+            null
+        } catch (e: RtmpException) {
+            e
+        } finally {
+            client.close()
+            t.join(2000)
+        }
+        assertNull("Mock server error: ${serverErr.get()}", serverErr.get())
+        assertNotNull("Expected RtmpException for BadName", err)
+        assertFalse("Expected non-retryable BadName error, got: ${err!!.message}", err.isRetryable)
+        assertFalse("Stream key leaked in exception message!", err.message.orEmpty().contains(secretKey))
+        assertFalse("Stream key leaked in lastRtmpError!", client.lastRtmpError.contains(secretKey))
+        assertEquals(PublishStage.REJECTED, client.publishStage)
     }
 
     private fun readExact(inp: BufferedInputStream, len: Int): ByteArray {

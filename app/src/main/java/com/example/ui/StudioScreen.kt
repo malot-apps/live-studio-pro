@@ -366,6 +366,7 @@ private fun StudioTopBar(
     )
 
     val isLive = broadcastState is BroadcastState.Live
+    val isPublishing = broadcastState is BroadcastState.Publishing
     val isConnecting = broadcastState is BroadcastState.Connecting ||
         broadcastState is BroadcastState.Preparing ||
         broadcastState is BroadcastState.Reconnecting
@@ -388,11 +389,12 @@ private fun StudioTopBar(
                     shape = RoundedCornerShape(6.dp),
                     color = when {
                         isLive -> TallyLive
+                        isPublishing -> SignalCyan
                         isConnecting -> SignalAmber
                         isError -> TallyLiveDim
                         else -> ConsoleSurfaceHigh
                     },
-                    border = if (!isLive && !isConnecting) BorderStroke(1.dp, ConsoleBorder) else null,
+                    border = if (!isLive && !isPublishing && !isConnecting) BorderStroke(1.dp, ConsoleBorder) else null,
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -402,11 +404,11 @@ private fun StudioTopBar(
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
-                                .alpha(if (isLive || isConnecting) dotAlpha else 1f)
+                                .alpha(if (isLive || isPublishing || isConnecting) dotAlpha else 1f)
                                 .background(
                                     color = when {
                                         isLive -> StudioTextPrimary
-                                        isConnecting -> ObsidianBg
+                                        isPublishing || isConnecting -> ObsidianBg
                                         isError -> TallyLive
                                         else -> StudioTextSecondary
                                     },
@@ -416,6 +418,7 @@ private fun StudioTopBar(
                         Text(
                             text = when (broadcastState) {
                                 is BroadcastState.Live -> "LIVE ${formatUptime(broadcastState.uptimeSec)}"
+                                is BroadcastState.Publishing -> "PUBLISHING"
                                 is BroadcastState.Connecting -> "CONNECTING"
                                 is BroadcastState.Reconnecting -> "RETRY ${broadcastState.retryInSec}s"
                                 is BroadcastState.Preparing -> "ENCODER"
@@ -427,7 +430,7 @@ private fun StudioTopBar(
                             fontWeight = FontWeight.Bold,
                             color = when {
                                 isLive -> StudioTextPrimary
-                                isConnecting -> ObsidianBg
+                                isPublishing || isConnecting -> ObsidianBg
                                 isError -> TallyLive
                                 else -> StudioTextSecondary
                             },
@@ -445,7 +448,9 @@ private fun StudioTopBar(
                     )
                     Text(
                         text = when (broadcastState) {
-                            is BroadcastState.Live -> "${broadcastState.bitrateKbps} kbps • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)} fps"
+                            is BroadcastState.Live -> "${broadcastState.bitrateKbps} kbps • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)} fps • ${broadcastState.framesSent} pkts"
+                            is BroadcastState.Publishing -> "Publish.Start OK • Verifying media…"
+                            is BroadcastState.Connecting -> "Handshake & RTMP connect…"
                             else -> activeSource.label
                         },
                         style = MaterialTheme.typography.labelSmall,
@@ -482,6 +487,7 @@ private fun StudioActionDock(
 ) {
     val isLive = broadcastState is BroadcastState.Live
     val isBusy = broadcastState is BroadcastState.Connecting ||
+        broadcastState is BroadcastState.Publishing ||
         broadcastState is BroadcastState.Reconnecting ||
         broadcastState is BroadcastState.Preparing ||
         broadcastState is BroadcastState.Stopping
@@ -574,6 +580,7 @@ private fun StudioActionDock(
                 Text(
                     text = when {
                         isLive -> "STOP STREAM"
+                        broadcastState is BroadcastState.Publishing -> "CANCEL PUBLISH"
                         broadcastState is BroadcastState.Connecting -> "CONNECTING…"
                         broadcastState is BroadcastState.Reconnecting -> "CANCEL (${broadcastState.retryInSec}s)"
                         broadcastState is BroadcastState.Preparing -> "STARTING…"

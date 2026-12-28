@@ -311,15 +311,17 @@ class FrameCompositor(private val context: Context) {
         val totalPixels = width * height
         if (pixelBuffer.size != totalPixels) pixelBuffer = IntArray(totalPixels)
 
+        val uvStride = (actualStride + 1) / 2
+        val uvHeight = (actualSlice + 1) / 2
         val yPlaneSize = actualStride * actualSlice
-        val uvPlaneSize = yPlaneSize / 2
-        val requiredYuv = yPlaneSize + uvPlaneSize
+        val uvTotalSize = if (semiPlanar) actualStride * uvHeight else 2 * uvStride * uvHeight
+        val requiredYuv = yPlaneSize + uvTotalSize
         if (yuvBuffer.size != requiredYuv) yuvBuffer = ByteArray(requiredYuv)
 
         bitmap.getPixels(pixelBuffer, 0, width, 0, 0, width, height)
 
         val uBase = yPlaneSize
-        val vBase = yPlaneSize + (actualStride / 2) * (actualSlice / 2)
+        val vBase = yPlaneSize + uvStride * uvHeight
 
         var p = 0
         for (j in 0 until height) {
@@ -345,8 +347,8 @@ class FrameCompositor(private val context: Context) {
                         }
                     } else {
                         val uvCol = i shr 1
-                        val uIdx = uBase + uvRow * (actualStride / 2) + uvCol
-                        val vIdx = vBase + uvRow * (actualStride / 2) + uvCol
+                        val uIdx = uBase + uvRow * uvStride + uvCol
+                        val vIdx = vBase + uvRow * uvStride + uvCol
                         if (uIdx < yuvBuffer.size && vIdx < yuvBuffer.size) {
                             yuvBuffer[uIdx] = u.coerceIn(0, 255).toByte()
                             yuvBuffer[vIdx] = v.coerceIn(0, 255).toByte()
@@ -356,6 +358,69 @@ class FrameCompositor(private val context: Context) {
             }
         }
         return yuvBuffer
+    }
+
+    /**
+     * Writes an ARGB Bitmap directly into MediaCodec's native YUV_420_888 input Image planes
+     * using each plane's exact rowStride and pixelStride. Returns total plane buffer span to queue.
+     */
+    fun fillYuv420ImagePlanes(
+        bitmap: Bitmap,
+        image: android.media.Image,
+    ): Int {
+        val width = min(bitmap.width, image.width)
+        val height = min(bitmap.height, image.height)
+        val totalPixels = bitmap.width * bitmap.height
+        if (pixelBuffer.size != totalPixels) pixelBuffer = IntArray(totalPixels)
+        bitmap.getPixels(pixelBuffer, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+
+        val yPlane = image.planes[0]
+        val uPlane = image.planes[1]
+        val vPlane = image.planes[2]
+
+        val yBuf = yPlane.buffer
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        val uRowStride = uPlane.rowStride
+        val uPixStride = uPlane.pixelStride
+        val vRowStride = vPlane.rowStride
+        val vPixStride = vPlane.pixelStride
+
+        val yLimit = yBuf.capacity()
+        val uLimit = uBuf.capacity()
+        val vLimit = vBuf.capacity()
+
+        for (j in 0 until height) {
+            var p = j * bitmap.width
+            val yRowBase = j * yRowStride
+            val uvRow = j shr 1
+            val uRowBase = uvRow * uRowStride
+            val vRowBase = uvRow * vRowStride
+            for (i in 0 until width) {
+                val c = pixelBuffer[p++]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+
+                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
+                val yIdx = yRowBase + i * yPixStride
+                if (yIdx < yLimit) yBuf.put(yIdx, y.coerceIn(0, 255).toByte())
+
+                if ((j and 1) == 0 && (i and 1) == 0) {
+                    val uvCol = i shr 1
+                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
+                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                    val uIdx = uRowBase + uvCol * uPixStride
+                    val vIdx = vRowBase + uvCol * vPixStride
+                    if (uIdx < uLimit) uBuf.put(uIdx, u.coerceIn(0, 255).toByte())
+                    if (vIdx < vLimit) vBuf.put(vIdx, v.coerceIn(0, 255).toByte())
+                }
+            }
+        }
+        return yLimit + uLimit + vLimit
     }
 
     fun release() {

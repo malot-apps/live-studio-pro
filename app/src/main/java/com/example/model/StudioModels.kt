@@ -137,12 +137,93 @@ data class RtmpSettings(
     }
 }
 
+enum class ConnectionStage(val label: String) {
+    DISCONNECTED("IDLE"),
+    TCP_TLS_OPEN("SOCKET"),
+    HANDSHAKE_OK("HANDSHAKE"),
+    CONNECTED("OK"),
+    FAILED("FAILED"),
+}
+
+enum class PublishStage(val label: String) {
+    NOT_STARTED("IDLE"),
+    CREATING_STREAM("CREATE"),
+    PUBLISH_REQUESTED("REQUESTED"),
+    PUBLISH_START("START"),
+    REJECTED("REJECTED"),
+}
+
+enum class MediaStage(val label: String) {
+    IDLE("IDLE"),
+    WAITING_FRAMES("NO FRAMES"),
+    WAITING_SPS_PPS("WAIT HDR"),
+    WAITING_IDR("WAIT IDR"),
+    TRANSMITTING("LIVE TX"),
+    STALLED("STALLED"),
+    FAILED("FAILED"),
+}
+
+@Immutable
+data class BroadcastDiagnostics(
+    val connectionStage: ConnectionStage = ConnectionStage.DISCONNECTED,
+    val publishStage: PublishStage = PublishStage.NOT_STARTED,
+    val mediaStage: MediaStage = MediaStage.IDLE,
+    val screenFramesCaptured: Long = 0L,
+    val screenCaptureErrors: Long = 0L,
+    val cameraFramesCaptured: Long = 0L,
+    val framesQueuedToEncoder: Long = 0L,
+    val encodedFrames: Long = 0L,
+    val videoPacketsSent: Long = 0L,
+    val audioPacketsSent: Long = 0L,
+    val keyframesSent: Long = 0L,
+    val droppedFrames: Long = 0L,
+    val skippedEmptyTags: Long = 0L,
+    val videoBytesSent: Long = 0L,
+    val audioBytesSent: Long = 0L,
+    val totalBytesSent: Long = 0L,
+    val avcSeqHeaderSent: Boolean = false,
+    val aacSeqHeaderSent: Boolean = false,
+    val spsSizeBytes: Int = 0,
+    val ppsSizeBytes: Int = 0,
+    val avcProfileLevel: String = "",
+    val lastVideoTimestampMs: Int = 0,
+    val lastAudioTimestampMs: Int = 0,
+    val pingsAnswered: Long = 0L,
+    val acksSent: Long = 0L,
+    val serverWindowAckSize: Int = 0,
+    val serverChunkSize: Int = 0,
+    val encoderInfo: String = "",
+    val encoderErrors: Long = 0L,
+    val lastEncoderError: String = "",
+    val rtmpFailures: Long = 0L,
+    val lastRtmpError: String = "",
+)
+
 sealed interface BroadcastState {
     data object Idle : BroadcastState
 
     data class Preparing(val step: String) : BroadcastState
 
-    data class Connecting(val endpoint: String) : BroadcastState
+    data class Connecting(
+        val endpoint: String,
+        val diagnostics: BroadcastDiagnostics = BroadcastDiagnostics(
+            connectionStage = ConnectionStage.TCP_TLS_OPEN,
+        ),
+    ) : BroadcastState
+
+    /**
+     * Separate state for NetStream.Publish.Start received BEFORE real video frames
+     * (AVC sequence header + IDR keyframe) are verified on the wire.
+     */
+    data class Publishing(
+        val endpoint: String,
+        val detail: String,
+        val diagnostics: BroadcastDiagnostics = BroadcastDiagnostics(
+            connectionStage = ConnectionStage.CONNECTED,
+            publishStage = PublishStage.PUBLISH_START,
+            mediaStage = MediaStage.WAITING_SPS_PPS,
+        ),
+    ) : BroadcastState
 
     data class Reconnecting(
         val endpoint: String,
@@ -168,6 +249,11 @@ sealed interface BroadcastState {
         val aacSeqHeaderSent: Boolean = false,
         val pingsAnswered: Long = 0L,
         val encoderInfo: String = "",
+        val diagnostics: BroadcastDiagnostics = BroadcastDiagnostics(
+            connectionStage = ConnectionStage.CONNECTED,
+            publishStage = PublishStage.PUBLISH_START,
+            mediaStage = MediaStage.TRANSMITTING,
+        ),
     ) : BroadcastState
 
     data object Stopping : BroadcastState
@@ -175,6 +261,7 @@ sealed interface BroadcastState {
     data class Error(
         val summary: String,
         val details: String,
+        val diagnostics: BroadcastDiagnostics? = null,
     ) : BroadcastState
 }
 

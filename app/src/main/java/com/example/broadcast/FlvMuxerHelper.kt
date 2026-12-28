@@ -229,4 +229,89 @@ object FlvMuxerHelper {
         out.write(raw)
         return out.toByteArray()
     }
+
+    /**
+     * Returns human-readable H.264 profile/level string from an SPS NAL unit (e.g., "0x42 / L3.1").
+     */
+    fun describeSpsProfileLevel(sps: ByteArray): String {
+        if (sps.size < 4) return "invalid"
+        val profile = sps[1].toInt() and 0xFF
+        val level = sps[3].toInt() and 0xFF
+        val levelStr = "${level / 10}.${level % 10}"
+        return "0x${profile.toString(16).uppercase().padStart(2, '0')} / L$levelStr"
+    }
+
+    /**
+     * Extracts all H.264 NAL unit types present in an Annex-B buffer.
+     */
+    fun extractNalTypes(annexBData: ByteArray): List<Int> =
+        splitAnnexBNalus(annexBData).mapNotNull { nalu ->
+            if (nalu.isEmpty()) null else nalu[0].toInt() and 0x1F
+        }
+
+    /**
+     * Validates an FLV AVC Sequence Header packet against ISO/IEC 14496-15.
+     * Returns null when valid, or a descriptive error reason when malformed.
+     */
+    fun validateAvcSequenceHeader(tag: ByteArray): String? {
+        if (tag.size < 16) return "AVC sequence header too short (${tag.size} bytes)"
+        if ((tag[0].toInt() and 0xFF) != 0x17) return "Expected frame/codec byte 0x17, got 0x${(tag[0].toInt() and 0xFF).toString(16)}"
+        if ((tag[1].toInt() and 0xFF) != 0x00) return "Expected AVCPacketType 0x00 (sequence header), got 0x${(tag[1].toInt() and 0xFF).toString(16)}"
+        if ((tag[5].toInt() and 0xFF) != 0x01) return "Expected configurationVersion=1"
+        if ((tag[9].toInt() and 0xFF) != 0xFF) return "Expected lengthSizeMinusOne byte 0xFF (4-byte AVCC lengths)"
+        val numSps = tag[10].toInt() and 0x1F
+        if (numSps < 1) return "Missing SPS count in AVCDecoderConfigurationRecord"
+        val spsLen = ((tag[11].toInt() and 0xFF) shl 8) or (tag[12].toInt() and 0xFF)
+        if (spsLen < 4 || 13 + spsLen + 3 > tag.size) return "Invalid SPS length ($spsLen) in AVC sequence header"
+        val spsType = tag[13].toInt() and 0x1F
+        if (spsType != NALU_SPS) return "SPS payload does not start with NAL type 7 (got $spsType)"
+        val ppsCountOff = 13 + spsLen
+        val numPps = tag[ppsCountOff].toInt() and 0xFF
+        if (numPps < 1 || ppsCountOff + 3 > tag.size) return "Missing PPS count in AVCDecoderConfigurationRecord"
+        val ppsLen = ((tag[ppsCountOff + 1].toInt() and 0xFF) shl 8) or (tag[ppsCountOff + 2].toInt() and 0xFF)
+        if (ppsLen < 1 || ppsCountOff + 3 + ppsLen > tag.size) return "Invalid PPS length ($ppsLen) in AVC sequence header"
+        val ppsType = tag[ppsCountOff + 3].toInt() and 0x1F
+        if (ppsType != NALU_PPS) return "PPS payload does not start with NAL type 8 (got $ppsType)"
+        return null
+    }
+
+    /**
+     * Validates an FLV AVC NALU video tag: verifies 5-byte header, packet type 0x01,
+     * and that every 4-byte length-prefixed AVCC NALU sums exactly to the packet boundary.
+     * Returns null when valid, or an error description when malformed.
+     */
+    fun validateAvcVideoTag(tag: ByteArray, requireKeyframe: Boolean = false): String? {
+        if (tag.size <= 9) return "AVC video tag too short (${tag.size} bytes)"
+        val frameCodec = tag[0].toInt() and 0xFF
+        if (frameCodec != 0x17 && frameCodec != 0x27) {
+            return "Invalid FLV video frame/codec byte 0x${frameCodec.toString(16)}"
+        }
+        if (requireKeyframe && frameCodec != 0x17) {
+            return "Expected keyframe byte 0x17, got 0x${frameCodec.toString(16)}"
+        }
+        if ((tag[1].toInt() and 0xFF) != 0x01) {
+            return "Expected AVCPacketType 0x01 (NALU), got 0x${(tag[1].toInt() and 0xFF).toString(16)}"
+        }
+        var offset = 5
+        var naluCount = 0
+        var sawIdr = false
+        while (offset < tag.size) {
+            if (offset + 4 > tag.size) return "Truncated AVCC 4-byte NALU length at offset $offset"
+            val len = ((tag[offset].toInt() and 0xFF) shl 24) or
+                ((tag[offset + 1].toInt() and 0xFF) shl 16) or
+                ((tag[offset + 2].toInt() and 0xFF) shl 8) or
+                (tag[offset + 3].toInt() and 0xFF)
+            offset += 4
+            if (len <= 0 || offset + len > tag.size) {
+                return "Invalid AVCC NALU length ($len) at offset ${offset - 4} (tag size=${tag.size})"
+            }
+            val naluType = tag[offset].toInt() and 0x1F
+            if (naluType == NALU_IDR) sawIdr = true
+            offset += len
+            naluCount++
+        }
+        if (naluCount == 0) return "AVC video tag contains 0 NALUs"
+        if (requireKeyframe && !sawIdr) return "Keyframe tag is missing an IDR slice (NAL type 5)"
+        return null
+    }
 }

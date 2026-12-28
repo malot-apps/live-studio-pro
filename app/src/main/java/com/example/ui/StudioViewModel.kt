@@ -156,7 +156,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         BroadcastForegroundService.start(
             context = ctx,
-            isStreaming = broadcastState.value is BroadcastState.Live,
+            isStreaming = broadcastState.value is BroadcastState.Live || broadcastState.value is BroadcastState.Publishing,
             mediaProjection = true,
             camera = false,
             mic = _uiState.value.hasMicPermission,
@@ -168,7 +168,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.activeSource == VideoSourceType.SCREEN_CAPTURE) {
             _uiState.update { it.copy(activeSource = VideoSourceType.NONE) }
         }
-        if (broadcastState.value !is BroadcastState.Live) {
+        if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing) {
             BroadcastForegroundService.stop(getApplication())
         }
     }
@@ -443,6 +443,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleBroadcast() {
         val current = broadcastState.value
         if (current is BroadcastState.Live ||
+            current is BroadcastState.Publishing ||
             current is BroadcastState.Connecting ||
             current is BroadcastState.Reconnecting ||
             current is BroadcastState.Preparing
