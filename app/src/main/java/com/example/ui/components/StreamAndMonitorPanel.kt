@@ -47,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -315,6 +316,64 @@ fun StreamPanel(
                             Modifier.weight(1f),
                         )
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile(
+                            label = "AVC HDR",
+                            value = when {
+                                live?.avcSeqHeaderSent == true -> "SENT"
+                                live != null -> "WAIT"
+                                else -> "—"
+                            },
+                            modifier = Modifier.weight(1f),
+                            valueColor = when {
+                                live?.avcSeqHeaderSent == true -> SignalEmerald
+                                live != null -> SignalAmber
+                                else -> StudioTextPrimary
+                            },
+                        )
+                        TelemetryTile(
+                            label = "KEYFRAMES",
+                            value = if (live != null) "${live.keyframesSent}" else "0",
+                            modifier = Modifier.weight(1f),
+                        )
+                        TelemetryTile(
+                            label = "AAC PKTS",
+                            value = if (live != null) "${live.audioPacketsSent}" else "0",
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    if (live != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            TelemetryTile(
+                                label = "AAC HDR",
+                                value = when {
+                                    live.aacSeqHeaderSent -> "SENT"
+                                    live.audioActive -> "WAIT"
+                                    else -> "OFF"
+                                },
+                                modifier = Modifier.weight(1f),
+                                valueColor = if (live.aacSeqHeaderSent) SignalEmerald else StudioTextSecondary,
+                            )
+                            TelemetryTile(
+                                label = "PINGS",
+                                value = "${live.pingsAnswered}",
+                                modifier = Modifier.weight(1f),
+                            )
+                            TelemetryTile(
+                                label = "STATUS",
+                                value = "VERIFIED",
+                                modifier = Modifier.weight(1f),
+                                valueColor = SignalEmerald,
+                            )
+                        }
+                        if (live.encoderInfo.isNotBlank()) {
+                            Text(
+                                text = "Encoder: ${live.encoderInfo}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextSecondary,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -403,6 +462,7 @@ private fun TelemetryTile(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    valueColor: Color = StudioTextPrimary,
 ) {
     Surface(
         color = ObsidianBg,
@@ -413,7 +473,7 @@ private fun TelemetryTile(
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
             Text(label, style = MaterialTheme.typography.labelSmall, color = StudioTextMuted)
             Spacer(modifier = Modifier.height(2.dp))
-            Text(value, style = MaterialTheme.typography.labelMedium, color = StudioTextPrimary, fontWeight = FontWeight.SemiBold)
+            Text(value, style = MaterialTheme.typography.labelMedium, color = valueColor, fontWeight = FontWeight.SemiBold)
         }
     }
 }

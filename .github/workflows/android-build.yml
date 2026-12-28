@@ -1,14 +1,21 @@
-name: Android Build & APK
+name: Android Build & Release APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  build-and-publish:
     runs-on: ubuntu-latest
 
     steps:
@@ -27,10 +34,10 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Ensure debug keystore exists for debug signingConfig
+      - name: Ensure debug keystore exists for unit tests and debug builds
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
+            keytool -genkeypair \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -39,20 +46,10 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Run unit and Robolectric tests
+      - name: Run unit, RTMP loopback, FLV, H.264, and Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
-
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: LiveStudioPro-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: Decode Release Keystore (when configured)
+      - name: Configure stable release signing key (from GitHub Secrets)
         id: signing_check
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -60,10 +57,12 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/my-upload-key.jks"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/my-upload-key.jks"
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Stable release signing key configured."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets (KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not configured. Building debug-signed LiveStudioPro.apk. Configure a stable release keystore so future updates install cleanly over existing builds."
           fi
 
       - name: Build Signed Release APK
@@ -72,12 +71,56 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease --stacktrace
+        run: |
+          ./gradlew :app:assembleRelease --stacktrace
+          APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "$APK_PATH"
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/LiveStudioPro.apk"
+          echo "build_variant=signed-release" >> "$GITHUB_ENV"
 
-      - name: Upload Signed Release APK artifact
-        if: steps.signing_check.outputs.signed == 'true'
+      - name: Build Debug APK (fallback when release secrets absent)
+        if: steps.signing_check.outputs.signed != 'true'
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace
+          APK_PATH="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "$APK_PATH"
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/LiveStudioPro.apk"
+          echo "build_variant=debug-fallback" >> "$GITHUB_ENV"
+
+      - name: Clean up decoded keystore
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/my-upload-key.jks"
+
+      - name: Verify LiveStudioPro.apk output
+        run: |
+          test -s "$GITHUB_WORKSPACE/LiveStudioPro.apk"
+          ls -lh "$GITHUB_WORKSPACE/LiveStudioPro.apk"
+
+      - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LiveStudioPro-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          name: LiveStudioPro-apk
+          path: LiveStudioPro.apk
           if-no-files-found: error
+
+      - name: Publish rolling "latest" GitHub Release
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: latest
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          body: |
+            Automated rolling build of **Live Studio Pro** from `${{ github.sha }}`.
+
+            - **Permanent download URL**: `https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudioPro.apk`
+            - **Build variant**: `${{ env.build_variant }}`
+            - **Tests**: Passed (`:app:testDebugUnitTest`)
+
+            Replaces the previous `LiveStudioPro.apk` asset on every passing build to `main`.
+          files: LiveStudioPro.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

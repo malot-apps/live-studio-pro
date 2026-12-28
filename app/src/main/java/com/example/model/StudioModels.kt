@@ -162,6 +162,12 @@ sealed interface BroadcastState {
         val droppedFrames: Long,
         val bytesSent: Long,
         val audioActive: Boolean,
+        val audioPacketsSent: Long = 0L,
+        val keyframesSent: Long = 0L,
+        val avcSeqHeaderSent: Boolean = false,
+        val aacSeqHeaderSent: Boolean = false,
+        val pingsAnswered: Long = 0L,
+        val encoderInfo: String = "",
     ) : BroadcastState
 
     data object Stopping : BroadcastState

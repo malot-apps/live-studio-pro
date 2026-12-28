@@ -314,6 +314,15 @@ class LiveBroadcastEngine(
         }
     }
 
+    private data class EncoderConfig(
+        val codec: MediaCodec,
+        val name: String,
+        val semiPlanar: Boolean,
+        val stride: Int,
+        val sliceHeight: Int,
+        val colorFormatLabel: String,
+    )
+
     private fun executeSingleBroadcastSession(
         settings: RtmpSettings,
         format: OutputFormat,
@@ -324,18 +333,20 @@ class LiveBroadcastEngine(
         try {
             val parsed = RtmpClient.parseUrl(endpoint, settings.streamKey)
 
-            // 1. Configure hardware H.264 encoder first so we know capabilities
-            val (encoder, semiPlanar) = createAvcEncoder(
+            // 1. Configure hardware H.264 encoder first so we know exact codec/stride/sliceHeight
+            val encCfg = createAvcEncoder(
                 width = format.width,
                 height = format.height,
                 fps = settings.fps,
                 bitrateKbps = settings.videoBitrateKbps,
             )
+            val encoder = encCfg.codec
             videoEncoder = encoder
             encoder.start()
+            val encoderSummary = "${encCfg.name} • ${encCfg.colorFormatLabel} (${encCfg.stride}×${encCfg.sliceHeight})"
             onLog(
                 LogLevel.INFO,
-                "H.264 encoder ready (${format.width}×${format.height} @ ${settings.fps}fps, ${settings.videoBitrateKbps}kbps, ${if (semiPlanar) "NV12" else "I420"}).",
+                "H.264 encoder ready: ${format.width}×${format.height}@${settings.fps}fps ${settings.videoBitrateKbps}kbps [$encoderSummary].",
             )
 
             // 2. Connect to real RTMP/RTMPS endpoint and await NetStream.Publish.Start
@@ -352,39 +363,68 @@ class LiveBroadcastEngine(
             )
 
             val startWallMs = System.currentTimeMillis()
-            val startNano = System.nanoTime()
+            val mediaOriginNano = System.nanoTime()
 
-            // 3. Optionally start real AAC audio capture thread
+            // 3. Optionally start real AAC audio capture thread (aligned to mediaOriginNano)
             var audioStarted = false
             if (wantAudio) {
-                audioStarted = startAudioPipeline(settings.audioBitrateKbps, startNano)
+                audioStarted = startAudioPipeline(settings.audioBitrateKbps, mediaOriginNano)
             } else if (settings.audioEnabled && !hasMicPermission) {
                 onLog(LogLevel.WARN, "Microphone permission not granted — streaming video only.")
             }
 
-            // 4. Transition to LIVE only after real server acknowledgement!
-            _broadcastState.value = BroadcastState.Live(
-                endpoint = "${parsed.host}:${parsed.port}/${parsed.app}",
-                startedAtMs = startWallMs,
-                uptimeSec = 0L,
-                actualFps = 0f,
-                bitrateKbps = 0,
-                framesSent = 0L,
-                droppedFrames = 0L,
-                bytesSent = rtmpClient.totalBytesSent,
-                audioActive = audioStarted,
-            )
+            // 4. Stay in Connecting("Verifying media packets…") until AVC Sequence Header + first IDR keyframe are REALLY sent!
+            _broadcastState.value = BroadcastState.Connecting("Sending H.264 SPS/PPS & first keyframe…")
 
             val frameIntervalNs = 1_000_000_000L / settings.fps.coerceIn(15, 60)
             var nextFrameNs = System.nanoTime()
+            var cachedSps: ByteArray? = null
+            var cachedPps: ByteArray? = null
             var avcHeaderSent = false
+            var firstKeyframeSent = false
+            var verifiedLive = false
+            var lastVideoPtsMs = 0
             val bufferInfo = MediaCodec.BufferInfo()
 
             var lastStatsMs = startWallMs
             var lastStatsBytes = rtmpClient.totalBytesSent
             var lastStatsFrames = 0L
 
+            fun trySendAvcHeader(vararg candidateBuffers: ByteArray?) {
+                if (avcHeaderSent) return
+                val pair = FlvMuxerHelper.extractSpsPps(*candidateBuffers)
+                if (pair.sps != null && cachedSps == null) cachedSps = pair.sps
+                if (pair.pps != null && cachedPps == null) cachedPps = pair.pps
+                val sps = cachedSps
+                val pps = cachedPps
+                if (sps != null && pps != null) {
+                    val seqHeader = FlvMuxerHelper.buildAvcSequenceHeader(sps, pps)
+                    rtmpClient.sendAvcSequenceHeader(seqHeader)
+                    avcHeaderSent = true
+                    onLog(
+                        LogLevel.OK,
+                        "Stage 5/5: AVC Sequence Header sent (SPS=${sps.size}B, PPS=${pps.size}B, profile=0x${(sps[1].toInt() and 0xFF).toString(16)}).",
+                    )
+                    // Request an immediate IDR sync frame so ingest starts decoding right away
+                    runCatching {
+                        val bundle = android.os.Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        }
+                        encoder.setParameters(bundle)
+                    }
+                }
+            }
+
             while (running.get() && rtmpClient.isConnected) {
+                rtmpClient.disconnectError?.let { throw it }
+
+                // Fail honestly if encoder never produces SPS/PPS + first keyframe within 6 seconds
+                if (!verifiedLive && System.currentTimeMillis() - startWallMs > 6_500L) {
+                    throw RtmpException(
+                        "Timed out verifying H.264 stream (avcHeaderSent=$avcHeaderSent, firstKeyframeSent=$firstKeyframeSent, encoder=${encCfg.name}).",
+                    )
+                }
+
                 val nowNs = System.nanoTime()
                 if (nowNs < nextFrameNs) {
                     val sleepMs = ((nextFrameNs - nowNs) / 1_000_000L).coerceIn(1L, 40L)
@@ -409,8 +449,13 @@ class LiveBroadcastEngine(
                     sourceTransform = currentTransform,
                     layers = currentLayers,
                 )
-                val yuv = compositor.bitmapToYuv420(composited, semiPlanar)
-                val ptsUs = (System.nanoTime() - startNano) / 1000L
+                val yuv = compositor.bitmapToYuv420(
+                    bitmap = composited,
+                    semiPlanar = encCfg.semiPlanar,
+                    stride = encCfg.stride,
+                    sliceHeight = encCfg.sliceHeight,
+                )
+                val ptsUs = (System.nanoTime() - mediaOriginNano) / 1000L
 
                 val inIndex = encoder.dequeueInputBuffer(10_000)
                 if (inIndex >= 0) {
@@ -425,36 +470,50 @@ class LiveBroadcastEngine(
                     droppedFrames.incrementAndGet()
                 }
 
-                while (running.get()) {
+                while (running.get() && rtmpClient.isConnected) {
                     val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 0)
                     when {
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val fmt = encoder.outputFormat
-                            val spsBuf = fmt.getByteBuffer("csd-0")
-                            val ppsBuf = fmt.getByteBuffer("csd-1")
-                            if (spsBuf != null && ppsBuf != null && !avcHeaderSent) {
-                                val sps = bufferToBytes(spsBuf)
-                                val pps = bufferToBytes(ppsBuf)
-                                val seqHeader = FlvMuxerHelper.buildAvcSequenceHeader(sps, pps)
-                                rtmpClient.sendVideoPacket(seqHeader, 0)
-                                avcHeaderSent = true
-                                onLog(LogLevel.OK, "AVC Sequence Header sent (SPS ${sps.size}B / PPS ${pps.size}B).")
-                            }
+                            val csd0 = fmt.getByteBuffer("csd-0")?.let { bufferToBytes(it) }
+                            val csd1 = fmt.getByteBuffer("csd-1")?.let { bufferToBytes(it) }
+                            onLog(LogLevel.INFO, "Encoder format ready (csd-0=${csd0?.size ?: 0}B, csd-1=${csd1?.size ?: 0}B).")
+                            trySendAvcHeader(csd0, csd1)
                         }
                         outIndex >= 0 -> {
                             val outBuf = encoder.getOutputBuffer(outIndex)
                             if (outBuf != null && bufferInfo.size > 0) {
+                                outBuf.position(bufferInfo.offset)
+                                outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                                val data = ByteArray(bufferInfo.size)
+                                outBuf.get(data)
                                 val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                if (!isConfig && avcHeaderSent) {
-                                    outBuf.position(bufferInfo.offset)
-                                    outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                                    val data = ByteArray(bufferInfo.size)
-                                    outBuf.get(data)
-                                    val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-                                    val tag = FlvMuxerHelper.buildAvcVideoTag(data, isKey)
-                                    val tsMs = (bufferInfo.presentationTimeUs / 1000L).toInt()
-                                    rtmpClient.sendVideoPacket(tag, tsMs)
-                                    framesSent.incrementAndGet()
+                                if (isConfig) {
+                                    // Many Qualcomm/MediaTek codecs deliver SPS/PPS inside CODEC_CONFIG!
+                                    trySendAvcHeader(data)
+                                } else {
+                                    // Some encoders embed inline SPS/PPS inside the first keyframe
+                                    if (!avcHeaderSent) trySendAvcHeader(data)
+                                    if (avcHeaderSent) {
+                                        val hintKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                        val built = FlvMuxerHelper.buildAvcVideoTag(data, hintKey)
+                                        if (built != null) {
+                                            val (tag, isKey) = built
+                                            // Wait for an actual IDR keyframe as the very first frame sent to Facebook Live
+                                            if (firstKeyframeSent || isKey) {
+                                                val rawTsMs = ((bufferInfo.presentationTimeUs / 1000L).toInt()).coerceAtLeast(0)
+                                                val tsMs = if (rawTsMs < lastVideoPtsMs) lastVideoPtsMs else rawTsMs
+                                                lastVideoPtsMs = tsMs
+                                                rtmpClient.sendVideoPacket(tag, tsMs, isKey)
+                                                framesSent.incrementAndGet()
+                                                if (!firstKeyframeSent && isKey) {
+                                                    firstKeyframeSent = true
+                                                    verifiedLive = true
+                                                    onLog(LogLevel.OK, "Verified: First IDR keyframe (${tag.size}B) transmitted — stream is LIVE.")
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             encoder.releaseOutputBuffer(outIndex, false)
@@ -464,7 +523,7 @@ class LiveBroadcastEngine(
                 }
 
                 val nowMs = System.currentTimeMillis()
-                if (nowMs - lastStatsMs >= 500L) {
+                if (verifiedLive && nowMs - lastStatsMs >= 500L) {
                     val elapsedSec = ((nowMs - lastStatsMs) / 1000f).coerceAtLeast(0.1f)
                     val curBytes = rtmpClient.totalBytesSent
                     val curFrames = framesSent.get()
@@ -480,12 +539,19 @@ class LiveBroadcastEngine(
                         droppedFrames = droppedFrames.get(),
                         bytesSent = curBytes,
                         audioActive = audioStarted && !currentMicMuted,
+                        audioPacketsSent = rtmpClient.audioPacketsSent.get(),
+                        keyframesSent = rtmpClient.keyframesSent.get(),
+                        avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
+                        aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
+                        pingsAnswered = rtmpClient.pingsAnswered.get(),
+                        encoderInfo = encoderSummary,
                     )
                     lastStatsMs = nowMs
                     lastStatsBytes = curBytes
                     lastStatsFrames = curFrames
                 }
             }
+            rtmpClient.disconnectError?.let { return it }
             return null
         } catch (_: InterruptedException) {
             return null
@@ -504,11 +570,12 @@ class LiveBroadcastEngine(
         height: Int,
         fps: Int,
         bitrateKbps: Int,
-    ): Pair<MediaCodec, Boolean> {
+    ): EncoderConfig {
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-        var chosenFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-        var chosenName: String? = null
+
+        data class Candidate(val name: String, val format: Int, val semiPlanar: Boolean, val label: String)
+        val candidates = mutableListOf<Candidate>()
 
         for (info in codecList.codecInfos) {
             if (!info.isEncoder) continue
@@ -516,39 +583,79 @@ class LiveBroadcastEngine(
             val caps = runCatching { info.getCapabilitiesForType(mime) }.getOrNull() ?: continue
             val supported = caps.colorFormats
             if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar)) {
-                chosenFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-                chosenName = info.name
-                break
-            } else if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)) {
-                chosenFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
-                chosenName = info.name
-                break
+                candidates += Candidate(info.name, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar, true, "NV12")
+            }
+            if (supported.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)) {
+                candidates += Candidate(info.name, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar, false, "I420")
             }
         }
 
-        val encoder = if (chosenName != null) {
-            MediaCodec.createByCodecName(chosenName)
-        } else {
-            MediaCodec.createEncoderByType(mime)
+        // Prefer hardware encoders first, then software c2.android/OMX.google fallback
+        val sorted = candidates.sortedBy { c ->
+            val lower = c.name.lowercase()
+            if (lower.startsWith("omx.google") || lower.startsWith("c2.android")) 1 else 0
         }
 
-        val mediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, chosenFormat)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        var lastError: Exception? = null
+        for (candidate in sorted) {
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createByCodecName(candidate.name)
+                val mediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, candidate.format)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2) // 2s GOP for Facebook Live
+                    setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                }
+                try {
+                    codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (_: Exception) {
+                    // Fallback without explicit CBR flag for codecs that only support VBR
+                    mediaFormat.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    codec.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+
+                val inFmt = codec.inputFormat
+                val stride = if (inFmt.containsKey(MediaFormat.KEY_STRIDE)) {
+                    inFmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(width)
+                } else {
+                    width
+                }
+                val sliceHeight = if (inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+                    inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(height)
+                } else {
+                    height
+                }
+                return EncoderConfig(
+                    codec = codec,
+                    name = candidate.name,
+                    semiPlanar = candidate.semiPlanar,
+                    stride = stride,
+                    sliceHeight = sliceHeight,
+                    colorFormatLabel = candidate.label,
+                )
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { codec?.release() }
+            }
         }
-        encoder.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val isSemiPlanar = chosenFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
-        return encoder to isSemiPlanar
+
+        throw RtmpException(
+            "No compatible H.264 encoder found for ${width}×${height}: ${lastError?.message ?: "unsupported format"}",
+            lastError,
+            isRetryable = false,
+        )
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAudioPipeline(audioBitrateKbps: Int, startNano: Long): Boolean {
+    private fun startAudioPipeline(audioBitrateKbps: Int, mediaOriginNano: Long): Boolean {
         return try {
             val sampleRate = 44100
+            val channels = 2
             val channelConfig = AudioFormat.CHANNEL_IN_STEREO
             val encoding = AudioFormat.ENCODING_PCM_16BIT
+            val bytesPerSampleFrame = channels * 2 // 16-bit stereo = 4 bytes/sample
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
             if (minBuf <= 0) return false
 
@@ -567,7 +674,7 @@ class LiveBroadcastEngine(
             val aacFormat = MediaFormat.createAudioFormat(
                 MediaFormat.MIMETYPE_AUDIO_AAC,
                 sampleRate,
-                2,
+                channels,
             ).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_BIT_RATE, audioBitrateKbps * 1000)
@@ -585,12 +692,17 @@ class LiveBroadcastEngine(
                 val pcmBuf = ByteArray(4096)
                 val info = MediaCodec.BufferInfo()
                 var headerSent = false
+                var totalSampleFrames = 0L
+                val startOffsetUs = ((System.nanoTime() - mediaOriginNano) / 1000L).coerceAtLeast(0L)
                 try {
                     while (running.get() && rtmpClient.isConnected) {
                         val read = recorder.read(pcmBuf, 0, pcmBuf.size)
                         if (read <= 0) continue
                         if (currentMicMuted) pcmBuf.fill(0, 0, read)
-                        val ptsUs = (System.nanoTime() - startNano) / 1000L
+                        // Exact sample-counted PTS avoids audio drift & jitter
+                        val ptsUs = startOffsetUs + (totalSampleFrames * 1_000_000L) / sampleRate
+                        totalSampleFrames += (read / bytesPerSampleFrame).toLong()
+
                         val inIdx = aEncoder.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
                             val inBuf = aEncoder.getInputBuffer(inIdx)
@@ -598,30 +710,39 @@ class LiveBroadcastEngine(
                             inBuf?.put(pcmBuf, 0, read)
                             aEncoder.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
                         }
-                        while (running.get()) {
+                        while (running.get() && rtmpClient.isConnected) {
                             val outIdx = aEncoder.dequeueOutputBuffer(info, 0)
                             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                val asc = aEncoder.outputFormat.getByteBuffer("csd-0")
-                                if (asc != null && !headerSent) {
-                                    rtmpClient.sendAudioPacket(
-                                        FlvMuxerHelper.buildAacSequenceHeader(bufferToBytes(asc)),
-                                        0,
-                                    )
+                                val asc = aEncoder.outputFormat.getByteBuffer("csd-0")?.let { bufferToBytes(it) }
+                                    ?: FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
+                                if (!headerSent) {
+                                    rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(asc))
                                     headerSent = true
+                                    onLog(LogLevel.OK, "AAC Sequence Header sent (${asc.size}B AudioSpecificConfig).")
                                 }
                             } else if (outIdx >= 0) {
                                 val outBuf = aEncoder.getOutputBuffer(outIdx)
                                 if (outBuf != null && info.size > 0) {
+                                    outBuf.position(info.offset)
+                                    outBuf.limit(info.offset + info.size)
+                                    val aac = ByteArray(info.size)
+                                    outBuf.get(aac)
                                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                    if (!isConfig && headerSent) {
-                                        outBuf.position(info.offset)
-                                        outBuf.limit(info.offset + info.size)
-                                        val aac = ByteArray(info.size)
-                                        outBuf.get(aac)
-                                        rtmpClient.sendAudioPacket(
-                                            FlvMuxerHelper.buildAacRawTag(aac),
-                                            (info.presentationTimeUs / 1000L).toInt(),
-                                        )
+                                    if (isConfig) {
+                                        if (!headerSent) {
+                                            rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(aac))
+                                            headerSent = true
+                                            onLog(LogLevel.OK, "AAC Sequence Header sent from CODEC_CONFIG (${aac.size}B).")
+                                        }
+                                    } else {
+                                        if (!headerSent) {
+                                            val fallbackAsc = FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
+                                            rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc))
+                                            headerSent = true
+                                            onLog(LogLevel.WARN, "AAC csd-0 absent; sent standard AAC-LC 44.1kHz stereo header.")
+                                        }
+                                        val tsMs = (info.presentationTimeUs / 1000L).toInt().coerceAtLeast(0)
+                                        rtmpClient.sendAudioPacket(FlvMuxerHelper.buildAacRawTag(aac), tsMs)
                                     }
                                 }
                                 aEncoder.releaseOutputBuffer(outIdx, false)
@@ -631,7 +752,7 @@ class LiveBroadcastEngine(
                         }
                     }
                 } catch (_: Exception) {
-                    // Handled by main loop shutdown
+                    // Handled by main loop / reader disconnectError
                 }
             }, "LiveStudioAudioEngine").apply {
                 isDaemon = true

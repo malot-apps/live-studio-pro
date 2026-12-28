@@ -16,6 +16,9 @@ object Amf0 {
     private const val TYPE_UNDEFINED = 0x06
     private const val TYPE_ECMA_ARRAY = 0x08
     private const val TYPE_OBJECT_END = 0x09
+    private const val TYPE_STRICT_ARRAY = 0x0A
+    private const val TYPE_DATE = 0x0B
+    private const val TYPE_LONG_STRING = 0x0C
 
     fun writeString(out: ByteArrayOutputStream, value: String) {
         val bytes = value.toByteArray(StandardCharsets.UTF_8)
@@ -108,6 +111,30 @@ object Amf0 {
         TYPE_ECMA_ARRAY -> {
             if (buf.remaining() >= 4) buf.int // array length hint
             readObject(buf)
+        }
+        TYPE_STRICT_ARRAY -> {
+            if (buf.remaining() < 4) return emptyList<Any?>()
+            val count = buf.int.coerceAtLeast(0)
+            buildList {
+                repeat(count) {
+                    if (!buf.hasRemaining()) return@repeat
+                    val m = buf.get().toInt() and 0xFF
+                    add(readByMarker(buf, m))
+                }
+            }
+        }
+        TYPE_DATE -> {
+            val ms = if (buf.remaining() >= 8) buf.double else 0.0
+            if (buf.remaining() >= 2) buf.short // timezone offset (reserved)
+            ms
+        }
+        TYPE_LONG_STRING -> {
+            if (buf.remaining() < 4) return ""
+            val len = buf.int
+            if (len <= 0 || buf.remaining() < len) return ""
+            val bytes = ByteArray(len)
+            buf.get(bytes)
+            String(bytes, StandardCharsets.UTF_8)
         }
         TYPE_OBJECT_END -> null
         else -> {
