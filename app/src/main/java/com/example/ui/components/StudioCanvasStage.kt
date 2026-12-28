@@ -69,18 +69,22 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalInspectionMode
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.model.BroadcastState
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
@@ -95,8 +99,10 @@ import com.example.ui.theme.SignalAmber
 import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.StudioTextPrimary
 import com.example.ui.theme.StudioTextSecondary
+import com.example.ui.theme.TallyLive
 import com.example.util.FacebookEmbedParser
 import com.example.util.StudioGraphicsMath
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -125,6 +131,7 @@ fun StudioCanvasStage(
     onAttachVideoTextureView: (TextureView?) -> Unit = {},
     pipLayout: PipLayout = PipLayout.NONE,
     pipScale: Float = 0.28f,
+    broadcastState: BroadcastState = BroadcastState.Idle,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -154,6 +161,12 @@ fun StudioCanvasStage(
 
         val stageWDp = with(density) { stageW.toDp() }
         val stageHDp = with(density) { stageH.toDp() }
+        val bezelBorderColor = when (broadcastState) {
+            is BroadcastState.Live -> TallyLive.copy(alpha = 0.85f)
+            is BroadcastState.Publishing, is BroadcastState.Connecting, is BroadcastState.Reconnecting -> SignalCyan.copy(alpha = 0.75f)
+            else -> ConsoleBorder
+        }
+        val bezelBorderWidth = if (broadcastState is BroadcastState.Live || broadcastState is BroadcastState.Publishing) 1.5.dp else 1.dp
 
         Box(
             modifier = Modifier
@@ -161,8 +174,8 @@ fun StudioCanvasStage(
                 .clip(RoundedCornerShape(if (isFullscreen) 4.dp else 8.dp))
                 .background(ConsoleSurface)
                 .border(
-                    width = 1.dp,
-                    color = ConsoleBorder,
+                    width = bezelBorderWidth,
+                    color = bezelBorderColor,
                     shape = RoundedCornerShape(if (isFullscreen) 4.dp else 8.dp),
                 )
                 .clipToBounds()
@@ -308,7 +321,7 @@ fun StudioCanvasStage(
             }
 
             // 2b. Shared animation clock (only ticks if at least one visible layer is animated)
-            val hasAnimatedLayer = layers.any { it.visible && (it.animation != LayerAnimation.NONE || it.type == LayerType.TICKER) }
+            val hasAnimatedLayer = layers.any { it.visible && it.animation != LayerAnimation.NONE }
             var animTimeMs by remember { mutableLongStateOf(0L) }
             LaunchedEffect(hasAnimatedLayer) {
                 if (!hasAnimatedLayer) return@LaunchedEffect
@@ -333,7 +346,7 @@ fun StudioCanvasStage(
                 )
             }
 
-            // 4. Compact resolution / format corner tag inside stage bezel
+            // 4. Compact resolution / format corner tag inside stage bezel (preview only)
             Surface(
                 shape = RoundedCornerShape(4.dp),
                 color = ObsidianBg.copy(alpha = 0.72f),
@@ -347,6 +360,47 @@ fun StudioCanvasStage(
                     color = StudioTextSecondary,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                 )
+            }
+
+            // 4b. Pro telemetry HUD inside top-right bezel while broadcasting (preview only — never encoded)
+            when (broadcastState) {
+                is BroadcastState.Live -> {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = ObsidianBg.copy(alpha = 0.78f),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .testTag("stage_live_hud"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .background(TallyLive, CircleShape),
+                            )
+                            Text(
+                                text = "${broadcastState.bitrateKbps} kbps • ${String.format(Locale.US, "%.0f", broadcastState.actualFps)} fps • ${broadcastState.droppedFrames} drop",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = StudioTextPrimary,
+                            )
+                        }
+                    }
+                }
+                is BroadcastState.Publishing -> {
+                    StageStatusBadge("PUBLISHING", SignalCyan, Modifier.align(Alignment.TopEnd).padding(6.dp))
+                }
+                is BroadcastState.Connecting -> {
+                    StageStatusBadge("CONNECTING", SignalAmber, Modifier.align(Alignment.TopEnd).padding(6.dp))
+                }
+                is BroadcastState.Reconnecting -> {
+                    StageStatusBadge("RETRY ${broadcastState.retryInSec}s", SignalAmber, Modifier.align(Alignment.TopEnd).padding(6.dp))
+                }
+                else -> Unit
             }
 
             // Honest notice chip when Facebook Embed WebView is active
@@ -554,6 +608,11 @@ private fun InteractiveLayerNode(
             when (layer.type) {
                 LayerType.TEXT, LayerType.WATERMARK -> {
                     val text = layer.text.ifBlank { if (layer.type == LayerType.WATERMARK) "LIVE STUDIO" else "Text" }
+                    val shadowStyle = if (!layer.showBackground) {
+                        TextStyle(shadow = Shadow(color = Color(0xCC000000), offset = Offset(1.5f, 1.5f), blurRadius = 3f))
+                    } else {
+                        TextStyle.Default
+                    }
                     Box(
                         modifier = Modifier
                             .then(
@@ -571,16 +630,28 @@ private fun InteractiveLayerNode(
                             color = Color(layer.textColorArgb),
                             fontSize = (layer.fontSizeSp * 0.72f).coerceIn(9f, 32f).sp,
                             fontWeight = FontWeight.Bold,
+                            style = shadowStyle,
                             maxLines = 2,
                         )
                     }
                 }
 
                 LayerType.LOWER_THIRD -> {
+                    val shadowStyle = if (!layer.showBackground) {
+                        TextStyle(shadow = Shadow(color = Color(0xCC000000), offset = Offset(1.5f, 1.5f), blurRadius = 3f))
+                    } else {
+                        TextStyle.Default
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .background(Color(layer.bgColorArgb), RoundedCornerShape(5.dp))
+                            .then(
+                                if (layer.showBackground) {
+                                    Modifier.background(Color(layer.bgColorArgb), RoundedCornerShape(5.dp))
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .clip(RoundedCornerShape(5.dp)),
                     ) {
                         Box(
@@ -597,6 +668,7 @@ private fun InteractiveLayerNode(
                                 color = Color(layer.textColorArgb),
                                 fontSize = (layer.fontSizeSp * 0.72f).coerceIn(10f, 22f).sp,
                                 fontWeight = FontWeight.Bold,
+                                style = shadowStyle,
                                 maxLines = 1,
                             )
                             if (layer.subtitle.isNotBlank()) {
@@ -604,6 +676,7 @@ private fun InteractiveLayerNode(
                                     text = layer.subtitle,
                                     color = Color(0xFFB4C6DA),
                                     fontSize = (layer.fontSizeSp * 0.48f).coerceIn(8f, 14f).sp,
+                                    style = shadowStyle,
                                     maxLines = 1,
                                 )
                             }
@@ -615,62 +688,111 @@ private fun InteractiveLayerNode(
                     val density = LocalDensity.current
                     val stageWDp = with(density) { stageWidthPx.toDp() }
                     val msg = layer.text.ifBlank { "Live Studio Pro • Direct RTMP Streaming" }
-                    val badge = layer.subtitle.ifBlank { "LIVE" }
+                    val badge = layer.subtitle.ifBlank { "LIVE" }.uppercase()
+                    val msgSp = (layer.fontSizeSp * 0.68f).coerceIn(9f, 16f).sp
+                    val textMeasurer = rememberTextMeasurer()
+                    val msgStyle = TextStyle(
+                        color = Color(layer.textColorArgb),
+                        fontSize = msgSp,
+                        fontWeight = FontWeight.SemiBold,
+                        shadow = if (!layer.showBackground) {
+                            Shadow(color = Color(0xCC000000), offset = Offset(1.5f, 1.5f), blurRadius = 3f)
+                        } else {
+                            null
+                        },
+                    )
+                    val measuredMsgPx = remember(msg, msgSp) {
+                        textMeasurer.measure(msg, style = msgStyle, maxLines = 1, softWrap = false).size.width.toFloat()
+                    }
+                    val badgeEstPx = with(density) { (badge.length * 8.dp.toPx() + 20.dp.toPx()).coerceAtLeast(48.dp.toPx()) }
+                    val scrollAreaPx = (stageWidthPx - badgeEstPx).coerceAtLeast(100f)
+                    val loopStride = measuredMsgPx + stageWidthPx * 0.30f
                     val scrollOffsetPx = if (layer.animation == LayerAnimation.SCROLL) {
-                        ((1f - animState.scrollProgress * 2f) * stageWidthPx * 0.65f).roundToInt()
+                        StudioGraphicsMath.computeTickerOffsetX(animState.scrollProgress, scrollAreaPx, loopStride).roundToInt()
                     } else {
                         0
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .width(stageWDp)
-                            .background(Color(layer.bgColorArgb))
-                            .clipToBounds(),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .background(Color(layer.accentColorArgb))
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = badge,
-                                color = ObsidianBg,
-                                fontSize = (layer.fontSizeSp * 0.62f).coerceIn(8f, 13f).sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
+                    val badgeColorInt = layer.accentColorArgb.toInt()
+                    val badgeInk = Color(StudioGraphicsMath.pickContrastForeground(badgeColorInt))
+
+                    Column(modifier = Modifier.width(stageWDp)) {
+                        if (layer.showBackground) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 1.5.dp)
+                                    .background(Color(layer.accentColorArgb).copy(alpha = 0.85f)),
                             )
                         }
-                        Box(
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .weight(1f)
-                                .clipToBounds()
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .fillMaxWidth()
+                                .then(
+                                    if (layer.showBackground) Modifier.background(Color(layer.bgColorArgb)) else Modifier,
+                                )
+                                .clipToBounds(),
                         ) {
-                            Text(
-                                text = msg,
-                                color = Color(layer.textColorArgb),
-                                fontSize = (layer.fontSizeSp * 0.68f).coerceIn(9f, 16f).sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                softWrap = false,
-                                modifier = Modifier.offset { IntOffset(scrollOffsetPx, 0) },
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .background(Color(layer.accentColorArgb))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = badge,
+                                    color = badgeInk,
+                                    fontSize = (layer.fontSizeSp * 0.62f).coerceIn(8f, 13f).sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clipToBounds()
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = msg,
+                                    style = msgStyle,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.offset { IntOffset(scrollOffsetPx, 0) },
+                                )
+                            }
                         }
                     }
                 }
 
                 LayerType.LOGO, LayerType.IMAGE -> {
                     val side = if (layer.type == LayerType.LOGO) 56.dp else 96.dp
+                    val cL = layer.cropLeft.coerceIn(0f, 0.42f)
+                    val cR = layer.cropRight.coerceIn(0f, 0.42f)
+                    val cT = layer.cropTop.coerceIn(0f, 0.42f)
+                    val cB = layer.cropBottom.coerceIn(0f, 0.42f)
+                    val cropBoostX = 1f / (1f - cL - cR).coerceAtLeast(0.16f)
+                    val cropBoostY = 1f / (1f - cT - cB).coerceAtLeast(0.16f)
                     if (!layer.imageUriString.isNullOrBlank()) {
-                        AsyncImage(
-                            model = layer.imageUriString,
-                            contentDescription = layer.name,
-                            contentScale = ContentScale.Crop,
+                        Box(
                             modifier = Modifier
                                 .size(side)
-                                .clip(RoundedCornerShape(6.dp)),
-                        )
+                                .clip(RoundedCornerShape(6.dp))
+                                .clipToBounds(),
+                        ) {
+                            AsyncImage(
+                                model = layer.imageUriString,
+                                contentDescription = layer.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = cropBoostX
+                                        scaleY = cropBoostY
+                                        translationX = ((cR - cL) * 0.5f) * size.width
+                                        translationY = ((cB - cT) * 0.5f) * size.height
+                                    },
+                            )
+                        }
                     } else {
                         Box(
                             modifier = Modifier
@@ -883,4 +1005,22 @@ private fun LocalOrHlsVideoSurface(
         modifier = modifier,
     )
 }
+
+@Composable
+private fun StageStatusBadge(label: String, accent: Color, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = ObsidianBg.copy(alpha = 0.82f),
+        modifier = modifier,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
 

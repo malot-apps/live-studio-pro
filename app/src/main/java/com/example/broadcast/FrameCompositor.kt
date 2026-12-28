@@ -30,11 +30,23 @@ class FrameCompositor(private val context: Context) {
     private var outCanvas: Canvas? = null
     private var pixelBuffer: IntArray = IntArray(0)
     private var yuvBuffer: ByteArray = ByteArray(0)
-    private val imageCache = mutableMapOf<String, Bitmap>()
+    private val imageCache: LinkedHashMap<String, Bitmap> = object : LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+            if (size > MAX_CACHED_IMAGES) {
+                eldest?.value?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                return true
+            }
+            return false
+        }
+    }
+    private val failedImageUris = mutableSetOf<String>()
 
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val reusablePath = android.graphics.Path()
+    private val reusableRectF = RectF()
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 3f
@@ -97,18 +109,19 @@ class FrameCompositor(private val context: Context) {
             // Picture-in-Picture overlay window (e.g., Camera over Screen / MP4 / HLS)
             val pipNorm = StudioGraphicsMath.computePipRect(pipLayout, pipScale)
             if (pipNorm != null && secondaryBitmap != null && !secondaryBitmap.isRecycled) {
-                val dst = RectF(
-                    pipNorm.left * width,
-                    pipNorm.top * height,
-                    pipNorm.right * width,
-                    pipNorm.bottom * height,
-                )
-                val radius = height * 0.02f
-                val clipPath = android.graphics.Path().apply {
-                    addRoundRect(dst, radius, radius, android.graphics.Path.Direction.CW)
+                val dst = reusableRectF.apply {
+                    set(
+                        pipNorm.left * width,
+                        pipNorm.top * height,
+                        pipNorm.right * width,
+                        pipNorm.bottom * height,
+                    )
                 }
+                val radius = height * 0.02f
+                reusablePath.reset()
+                reusablePath.addRoundRect(dst, radius, radius, android.graphics.Path.Direction.CW)
                 canvas.save()
-                canvas.clipPath(clipPath)
+                canvas.clipPath(reusablePath)
                 drawBitmapCoverInRect(canvas, secondaryBitmap, dst)
                 canvas.restore()
                 canvas.drawRoundRect(dst, radius, radius, borderPaint)
@@ -199,9 +212,27 @@ class FrameCompositor(private val context: Context) {
         canvas.restore()
     }
 
+    private fun drawTextWithOptionalShadow(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        y: Float,
+        paint: Paint,
+        shadowAlpha: Int,
+        drawShadow: Boolean,
+    ) {
+        if (drawShadow && shadowAlpha > 0) {
+            val offset = (paint.textSize * 0.06f).coerceIn(1.5f, 4f)
+            shadowPaint.set(paint)
+            shadowPaint.color = applyAlpha(Color.argb(200, 0, 0, 0), shadowAlpha)
+            canvas.drawText(text, x + offset, y + offset, shadowPaint)
+        }
+        canvas.drawText(text, x, y, paint)
+    }
+
     private fun drawLayer(canvas: Canvas, outW: Int, outH: Int, layer: StudioLayer, frameTimeMs: Long) {
         val anim = StudioGraphicsMath.computeAnimationState(
-            animation = if (layer.type == LayerType.TICKER) LayerAnimation.SCROLL else layer.animation,
+            animation = layer.animation,
             speed = layer.animationSpeed,
             timeMs = frameTimeMs,
             stageHeightPx = outH.toFloat(),
@@ -213,11 +244,18 @@ class FrameCompositor(private val context: Context) {
         val densityScale = outH / 400f
 
         if (layer.type == LayerType.TICKER) {
-            val barH = (layer.fontSizeSp * 1.9f * densityScale).coerceIn(outH * 0.055f, outH * 0.14f)
+            val barH = (layer.fontSizeSp * 1.9f * densityScale * scaleFactor.coerceIn(0.6f, 1.8f))
+                .coerceIn(outH * 0.055f, outH * 0.16f)
             val top = (cy - barH / 2f).coerceIn(0f, outH - barH)
             val bot = top + barH
-            bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
-            canvas.drawRect(0f, top, outW.toFloat(), bot, bgPaint)
+
+            if (layer.showBackground) {
+                bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
+                canvas.drawRect(0f, top, outW.toFloat(), bot, bgPaint)
+                // Crisp broadcast top hairline accent
+                bgPaint.color = applyAlpha(layer.accentColorArgb.toInt(), (alphaInt * 0.85f).toInt())
+                canvas.drawRect(0f, top, outW.toFloat(), top + (2f * densityScale).coerceAtLeast(2f), bgPaint)
+            }
 
             val badgeText = layer.subtitle.ifBlank { "LIVE" }.uppercase()
             val badgeFontSize = barH * 0.42f
@@ -226,7 +264,7 @@ class FrameCompositor(private val context: Context) {
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
             }
-            val badgeW = max(textPaint.measureText(badgeText) + barH * 0.7f, barH * 1.8f)
+            val badgeW = max(textPaint.measureText(badgeText) + barH * 0.72f, barH * 1.8f)
             val scrollText = layer.text.ifBlank { "LIVE STUDIO PRO  •  Welcome to our live broadcast" }
             val tickerSize = barH * 0.46f
             textPaint.apply {
@@ -234,21 +272,29 @@ class FrameCompositor(private val context: Context) {
                 color = applyAlpha(layer.textColorArgb.toInt(), alphaInt)
                 textAlign = Paint.Align.LEFT
             }
-            val msgW = textPaint.measureText(scrollText) + outW * 0.35f
+            val measuredMsgW = textPaint.measureText(scrollText)
+            val msgLoopStride = measuredMsgW + outW * 0.30f
             val scrollAreaW = (outW - badgeW).coerceAtLeast(100f)
-            val xOffset = outW - anim.scrollProgress * (scrollAreaW + msgW)
+            val xOffset = if (layer.animation == LayerAnimation.SCROLL) {
+                badgeW + StudioGraphicsMath.computeTickerOffsetX(anim.scrollProgress, scrollAreaW, msgLoopStride)
+            } else {
+                badgeW + 14f * densityScale
+            }
             canvas.save()
             canvas.clipRect(badgeW, top, outW.toFloat(), bot)
             val fm = textPaint.fontMetrics
             val baseline = top + (barH - (fm.ascent + fm.descent)) / 2f
-            canvas.drawText(scrollText, xOffset, baseline, textPaint)
-            canvas.drawText(scrollText, xOffset + msgW, baseline, textPaint)
+            drawTextWithOptionalShadow(canvas, scrollText, xOffset, baseline, textPaint, alphaInt, !layer.showBackground)
+            if (layer.animation == LayerAnimation.SCROLL) {
+                drawTextWithOptionalShadow(canvas, scrollText, xOffset + msgLoopStride, baseline, textPaint, alphaInt, !layer.showBackground)
+            }
             canvas.restore()
 
-            bgPaint.color = applyAlpha(layer.accentColorArgb.toInt(), alphaInt)
+            val badgeColorInt = layer.accentColorArgb.toInt()
+            bgPaint.color = applyAlpha(badgeColorInt, alphaInt)
             canvas.drawRect(0f, top, badgeW, bot, bgPaint)
             textPaint.apply {
-                color = applyAlpha(Color.rgb(10, 13, 18), alphaInt)
+                color = applyAlpha(StudioGraphicsMath.pickContrastForeground(badgeColorInt), alphaInt)
                 textSize = badgeFontSize
                 textAlign = Paint.Align.CENTER
             }
@@ -274,9 +320,9 @@ class FrameCompositor(private val context: Context) {
                 }
                 val fm = textPaint.fontMetrics
                 val textW = textPaint.measureText(text)
-                val padX = 16f * densityScale * 0.6f
-                val padY = 8f * densityScale * 0.6f
-                val boxRect = RectF(
+                val padX = 16f * densityScale * 0.65f
+                val padY = 8f * densityScale * 0.65f
+                reusableRectF.set(
                     -textW / 2f - padX,
                     fm.ascent - padY,
                     textW / 2f + padX,
@@ -285,9 +331,9 @@ class FrameCompositor(private val context: Context) {
                 if (layer.showBackground) {
                     bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
                     val radius = 8f * densityScale * 0.6f
-                    canvas.drawRoundRect(boxRect, radius, radius, bgPaint)
+                    canvas.drawRoundRect(reusableRectF, radius, radius, bgPaint)
                 }
-                canvas.drawText(text, 0f, 0f, textPaint)
+                drawTextWithOptionalShadow(canvas, text, 0f, 0f, textPaint, alphaInt, !layer.showBackground)
             }
 
             LayerType.LOWER_THIRD -> {
@@ -309,10 +355,12 @@ class FrameCompositor(private val context: Context) {
                 val barW = 5f * densityScale
                 val boxW = max(titleW, subW) + padX * 2f + barW
                 val boxH = if (sub.isNotBlank()) titleSize + subSize + 18f * densityScale else titleSize + 16f * densityScale
-                val rect = RectF(-boxW / 2f, -boxH / 2f, boxW / 2f, boxH / 2f)
+                val rect = reusableRectF.apply { set(-boxW / 2f, -boxH / 2f, boxW / 2f, boxH / 2f) }
 
-                bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
-                canvas.drawRoundRect(rect, 6f * densityScale, 6f * densityScale, bgPaint)
+                if (layer.showBackground) {
+                    bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
+                    canvas.drawRoundRect(rect, 6f * densityScale, 6f * densityScale, bgPaint)
+                }
 
                 bgPaint.color = applyAlpha(layer.accentColorArgb.toInt(), alphaInt)
                 canvas.drawRect(rect.left, rect.top, rect.left + barW, rect.bottom, bgPaint)
@@ -321,13 +369,13 @@ class FrameCompositor(private val context: Context) {
                 textPaint.color = applyAlpha(layer.textColorArgb.toInt(), alphaInt)
                 textPaint.textSize = titleSize
                 textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                canvas.drawText(title, tx, rect.top + titleSize + 4f * densityScale, textPaint)
+                drawTextWithOptionalShadow(canvas, title, tx, rect.top + titleSize + 4f * densityScale, textPaint, alphaInt, !layer.showBackground)
 
                 if (sub.isNotBlank()) {
                     textPaint.color = applyAlpha(Color.rgb(180, 198, 218), alphaInt)
                     textPaint.textSize = subSize
                     textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-                    canvas.drawText(sub, tx, rect.bottom - 7f * densityScale, textPaint)
+                    drawTextWithOptionalShadow(canvas, sub, tx, rect.bottom - 7f * densityScale, textPaint, alphaInt, !layer.showBackground)
                 }
             }
 
@@ -384,17 +432,32 @@ class FrameCompositor(private val context: Context) {
         return (argb and 0x00FFFFFF) or (combined shl 24)
     }
 
+    fun putOverlayBitmapForTesting(key: String, bitmap: Bitmap) {
+        failedImageUris.remove(key)
+        imageCache[key] = bitmap
+    }
+
     fun loadCachedBitmap(uriString: String): Bitmap? {
         imageCache[uriString]?.let { if (!it.isRecycled) return it }
+        if (uriString in failedImageUris) return null
         return runCatching {
             val uri = Uri.parse(uriString)
+            // Pass 1: read dimensions only to avoid huge RAM allocations on 12MP+ logos/photos
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+                BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            val sampleSize = StudioGraphicsMath.computeInSampleSize(bounds.outWidth, bounds.outHeight, MAX_OVERLAY_DIM_PX)
+            // Pass 2: decode downsampled ARGB bitmap
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inSampleSize = sampleSize
+            }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
                 val bmp = BitmapFactory.decodeStream(stream, null, opts) ?: return@use null
-                // Downscale huge photos to max 1280px for real-time compositing speed
                 val maxDim = max(bmp.width, bmp.height)
-                val scaled = if (maxDim > 1280) {
-                    val ratio = 1280f / maxDim
+                val scaled = if (maxDim > MAX_OVERLAY_DIM_PX) {
+                    val ratio = MAX_OVERLAY_DIM_PX.toFloat() / maxDim
                     val m = Matrix().apply { postScale(ratio, ratio) }
                     Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true).also {
                         if (it != bmp) bmp.recycle()
@@ -402,13 +465,11 @@ class FrameCompositor(private val context: Context) {
                 } else {
                     bmp
                 }
-                if (imageCache.size > 12) {
-                    val firstKey = imageCache.keys.firstOrNull()
-                    if (firstKey != null) imageCache.remove(firstKey)?.recycle()
-                }
                 imageCache[uriString] = scaled
                 scaled
             }
+        }.onFailure {
+            failedImageUris.add(uriString)
         }.getOrNull()
     }
 
@@ -547,5 +608,11 @@ class FrameCompositor(private val context: Context) {
         outCanvas = null
         imageCache.values.forEach { runCatching { it.recycle() } }
         imageCache.clear()
+        failedImageUris.clear()
+    }
+
+    companion object {
+        private const val MAX_CACHED_IMAGES = 12
+        private const val MAX_OVERLAY_DIM_PX = 1280
     }
 }

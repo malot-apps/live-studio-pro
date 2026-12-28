@@ -1059,9 +1059,98 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun commitLayers(updated: List<StudioLayer>, selectId: String?) {
-        _uiState.update { it.copy(layers = updated, selectedLayerId = selectId) }
+        val state = _uiState.value
+        val activeId = state.activeSceneId
+        val updatedScenes = if (activeId.isNotBlank()) {
+            state.scenes.map { s -> if (s.id == activeId) s.copy(layers = updated) else s }
+        } else {
+            state.scenes
+        }
+        _uiState.update { it.copy(layers = updated, selectedLayerId = selectId, scenes = updatedScenes) }
         broadcastEngine.currentLayers = updated
-        viewModelScope.launch { repository.saveLayers(updated) }
+        viewModelScope.launch {
+            repository.saveLayers(updated)
+            if (activeId.isNotBlank()) repository.saveScenes(updatedScenes, activeId)
+        }
+    }
+
+    fun alignLayer(id: String, preset: com.example.util.StudioGraphicsMath.LayerAlignPreset) {
+        val list = _uiState.value.layers
+        val target = list.firstOrNull { it.id == id } ?: return
+        val next = target.copy(
+            offsetX = if (target.type == LayerType.TICKER) 0f else preset.offsetX,
+            offsetY = preset.offsetY,
+        )
+        commitLayers(list.map { if (it.id == id) next else it }, selectId = id)
+    }
+
+    fun applyGraphicPreset(presetId: String) {
+        val layer = when (presetId) {
+            "breaking" -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Breaking Banner",
+                type = LayerType.TICKER,
+                text = "BREAKING • Live update streaming directly from Android",
+                subtitle = "BREAKING",
+                fontSizeSp = 15f,
+                bgColorArgb = 0xE60A0D12L,
+                accentColorArgb = 0xFFFF3B4EL,
+                textColorArgb = 0xFFFFFFFFL,
+                offsetX = 0f,
+                offsetY = 0.43f,
+                animation = LayerAnimation.SCROLL,
+                animationSpeed = 1.1f,
+            )
+            "presenter" -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Presenter Tag",
+                type = LayerType.LOWER_THIRD,
+                text = "Host Name",
+                subtitle = "Live Studio Pro • On Air",
+                fontSizeSp = 16f,
+                bgColorArgb = 0xE60D1520L,
+                accentColorArgb = 0xFF00D4FFL,
+                textColorArgb = 0xFFF0F4F8L,
+                offsetX = -0.14f,
+                offsetY = 0.28f,
+                animation = LayerAnimation.SLIDE_IN,
+                animationSpeed = 0.7f,
+            )
+            "channel_bug" -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Channel Bug",
+                type = LayerType.WATERMARK,
+                text = "● LIVE HD",
+                fontSizeSp = 12f,
+                opacity = 0.88f,
+                bgColorArgb = 0xCCFF3B4EL,
+                textColorArgb = 0xFFFFFFFFL,
+                offsetX = 0.34f,
+                offsetY = -0.37f,
+                scale = 0.92f,
+                animation = LayerAnimation.PULSE,
+                animationSpeed = 0.8f,
+            )
+            "promo" -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Promo Ticker",
+                type = LayerType.TICKER,
+                text = "Follow & share this live stream • Drop your questions in the comments!",
+                subtitle = "INFO",
+                fontSizeSp = 14f,
+                bgColorArgb = 0xE60A3040L,
+                accentColorArgb = 0xFF00D4FFL,
+                textColorArgb = 0xFFFFFFFFL,
+                offsetX = 0f,
+                offsetY = 0.43f,
+                animation = LayerAnimation.SCROLL,
+                animationSpeed = 0.95f,
+            )
+            else -> return
+        }
+        val updated = _uiState.value.layers + layer
+        commitLayers(updated, selectId = layer.id)
+        appendLog(LogLevel.OK, "Added broadcast template '${layer.name}' to active scene.")
     }
 
     // --- RTMP Settings & Connection Monitoring ---

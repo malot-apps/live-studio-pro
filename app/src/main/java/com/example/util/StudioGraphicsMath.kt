@@ -102,6 +102,54 @@ object StudioGraphicsMath {
     }
 
     /**
+     * Shared marquee X offset used identically by Compose live preview and FrameCompositor RTMP output.
+     */
+    fun computeTickerOffsetX(
+        scrollProgress: Float,
+        areaWidthPx: Float,
+        messageWidthPx: Float,
+    ): Float {
+        val safeArea = areaWidthPx.coerceAtLeast(1f)
+        val safeMsg = messageWidthPx.coerceAtLeast(1f)
+        val travel = safeArea + safeMsg
+        return safeArea - scrollProgress.coerceIn(0f, 1f) * travel
+    }
+
+    /**
+     * Returns readable dark or white ARGB ink for a given background ARGB color.
+     */
+    fun pickContrastForeground(bgArgb: Int): Int {
+        val r = (bgArgb ushr 16) and 0xFF
+        val g = (bgArgb ushr 8) and 0xFF
+        val b = bgArgb and 0xFF
+        val luma = 0.299f * r + 0.587f * g + 0.114f * b
+        return if (luma > 145f) 0xFF0A0D12.toInt() else 0xFFFFFFFF.toInt()
+    }
+
+    enum class LayerAlignPreset(val id: String, val label: String, val offsetX: Float, val offsetY: Float) {
+        TOP_LEFT("tl", "TL", -0.32f, -0.36f),
+        TOP_CENTER("tc", "Top", 0f, -0.38f),
+        TOP_RIGHT("tr", "TR", 0.32f, -0.36f),
+        CENTER("c", "Center", 0f, 0f),
+        BOTTOM_LEFT("bl", "BL", -0.24f, 0.30f),
+        BOTTOM_CENTER("bc", "Bottom", 0f, 0.40f),
+        BOTTOM_RIGHT("br", "BR", 0.30f, 0.34f),
+    }
+
+    /**
+     * Computes power-of-two inSampleSize so large logos/images never bloat heap before scaling.
+     */
+    fun computeInSampleSize(srcWidth: Int, srcHeight: Int, maxDim: Int = 1280): Int {
+        var inSampleSize = 1
+        val largest = maxOf(srcWidth, srcHeight)
+        if (largest <= maxDim || maxDim <= 0) return 1
+        while ((largest / inSampleSize) > maxDim * 2) {
+            inSampleSize *= 2
+        }
+        return inSampleSize.coerceAtLeast(1)
+    }
+
+    /**
      * Mixes two little-endian 16-bit PCM byte arrays with independent gains and safe int16 clamping.
      */
     fun mixPcm16(

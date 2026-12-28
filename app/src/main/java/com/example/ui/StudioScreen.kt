@@ -197,6 +197,7 @@ fun StudioScreen(
                         onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
                         pipLayout = uiState.pipLayout,
                         pipScale = uiState.pipScale,
+                        broadcastState = broadcastState,
                         modifier = Modifier.weight(1f),
                     )
                     HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
@@ -295,6 +296,7 @@ fun StudioScreen(
                         onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
                         pipLayout = uiState.pipLayout,
                         pipScale = uiState.pipScale,
+                        broadcastState = broadcastState,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.42f),
@@ -399,6 +401,7 @@ private fun FullscreenPreviewLayout(
             onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
             pipLayout = uiState.pipLayout,
             pipScale = uiState.pipScale,
+            broadcastState = broadcastState,
             modifier = Modifier.weight(1f),
         )
         StudioActionDock(
@@ -867,6 +870,9 @@ private fun ActivePanelContent(
             onMoveOrder = viewModel::moveLayerOrder,
             onDuplicateLayer = viewModel::duplicateLayer,
             onDeleteLayer = viewModel::deleteLayer,
+            activeSceneName = uiState.scenes.firstOrNull { it.id == uiState.activeSceneId }?.name.orEmpty(),
+            onAlignLayer = viewModel::alignLayer,
+            onApplyTemplate = viewModel::applyGraphicPreset,
             modifier = modifier,
         )
 
