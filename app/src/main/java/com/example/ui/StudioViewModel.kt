@@ -1,0 +1,500 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.broadcast.BroadcastForegroundService
+import com.example.broadcast.LiveBroadcastEngine
+import com.example.data.StudioPreferencesRepository
+import com.example.model.BroadcastLogEntry
+import com.example.model.BroadcastState
+import com.example.model.ConnectionProbeResult
+import com.example.model.FacebookEmbedAnalysis
+import com.example.model.LayerType
+import com.example.model.LogLevel
+import com.example.model.OutputFormat
+import com.example.model.ProbeStatus
+import com.example.model.RtmpSettings
+import com.example.model.SourceTransform
+import com.example.model.StudioLayer
+import com.example.model.StudioTab
+import com.example.model.VideoSourceType
+import com.example.util.FacebookEmbedParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+
+data class StudioUiState(
+    val activeTab: StudioTab = StudioTab.SOURCES,
+    val outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
+    val activeSource: VideoSourceType = VideoSourceType.NONE,
+    val mediaSourceUri: String? = null,
+    val sourceTransform: SourceTransform = SourceTransform(),
+    val layers: List<StudioLayer> = emptyList(),
+    val selectedLayerId: String? = null,
+    val rtmpSettings: RtmpSettings = RtmpSettings(),
+    val facebookInput: String = "",
+    val facebookAnalysis: FacebookEmbedAnalysis = FacebookEmbedParser.analyze(""),
+    val facebookEmbedLoadedUrl: String? = null,
+    val showSafeGrid: Boolean = true,
+    val isFullscreenPreview: Boolean = false,
+    val isMicMuted: Boolean = false,
+    val probeResult: ConnectionProbeResult = ConnectionProbeResult(),
+    val logs: List<BroadcastLogEntry> = emptyList(),
+    val statusBanner: String? = null,
+    val hasCameraPermission: Boolean = false,
+    val hasMicPermission: Boolean = false,
+)
+
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository = StudioPreferencesRepository(application)
+    private val logSeq = AtomicLong(1)
+    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    private val _uiState = MutableStateFlow(StudioUiState())
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    val broadcastEngine = LiveBroadcastEngine(application) { level, message ->
+        appendLog(level, message)
+    }
+
+    val broadcastState: StateFlow<BroadcastState> = broadcastEngine.broadcastState
+    val screenPreviewBitmap: StateFlow<Bitmap?> = broadcastEngine.screenPreviewBitmap
+    val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
+
+    init {
+        BroadcastForegroundService.onStopRequested = {
+            broadcastEngine.stopBroadcast()
+            broadcastEngine.stopScreenCapture()
+        }
+        appendLog(LogLevel.INFO, "Live Studio Pro engine initialized (on-device processing).")
+
+        viewModelScope.launch {
+            val saved = repository.configFlow.first()
+            val analysis = FacebookEmbedParser.analyze(saved.facebookInput)
+            _uiState.update {
+                it.copy(
+                    rtmpSettings = saved.rtmpSettings,
+                    outputFormat = saved.outputFormat,
+                    facebookInput = saved.facebookInput,
+                    facebookAnalysis = analysis,
+                    layers = saved.layers,
+                    selectedLayerId = saved.layers.firstOrNull()?.id,
+                )
+            }
+            broadcastEngine.currentLayers = saved.layers
+        }
+    }
+
+    fun selectTab(tab: StudioTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun toggleFullscreenPreview(enabled: Boolean) {
+        _uiState.update { it.copy(isFullscreenPreview = enabled) }
+    }
+
+    fun toggleSafeGrid() {
+        _uiState.update { it.copy(showSafeGrid = !it.showSafeGrid) }
+    }
+
+    fun toggleMicMute() {
+        val next = !_uiState.value.isMicMuted
+        _uiState.update { it.copy(isMicMuted = next) }
+        broadcastEngine.currentMicMuted = next
+        appendLog(LogLevel.INFO, if (next) "Microphone muted." else "Microphone unmuted.")
+    }
+
+    fun clearStatusBanner() {
+        _uiState.update { it.copy(statusBanner = null) }
+    }
+
+    fun updatePermissionStates(cameraGranted: Boolean, micGranted: Boolean) {
+        _uiState.update {
+            it.copy(hasCameraPermission = cameraGranted, hasMicPermission = micGranted)
+        }
+    }
+
+    fun setOutputFormat(format: OutputFormat) {
+        _uiState.update { it.copy(outputFormat = format) }
+        appendLog(LogLevel.INFO, "Output canvas set to ${format.label} (${format.width}×${format.height}).")
+        viewModelScope.launch { repository.saveOutputFormat(format) }
+    }
+
+    fun setActiveSource(source: VideoSourceType) {
+        if (source != VideoSourceType.SCREEN_CAPTURE && isScreenCaptureActive.value) {
+            broadcastEngine.stopScreenCapture()
+        }
+        _uiState.update { it.copy(activeSource = source) }
+        broadcastEngine.setActiveSourceMode(
+            isCamera = source == VideoSourceType.CAMERA_BACK || source == VideoSourceType.CAMERA_FRONT,
+            isImage = source == VideoSourceType.IMAGE_MEDIA,
+        )
+        appendLog(LogLevel.INFO, "Source switched to ${source.label}.")
+    }
+
+    fun onScreenCaptureResult(resultCode: Int, data: Intent) {
+        val ctx = getApplication<Application>()
+        BroadcastForegroundService.onServiceReady = {
+            BroadcastForegroundService.onServiceReady = null
+            broadcastEngine.startScreenCapture(resultCode, data, _uiState.value.outputFormat)
+            _uiState.update { it.copy(activeSource = VideoSourceType.SCREEN_CAPTURE) }
+            broadcastEngine.setActiveSourceMode(isCamera = false, isImage = false)
+        }
+        BroadcastForegroundService.start(
+            context = ctx,
+            isStreaming = broadcastState.value is BroadcastState.Live,
+            mediaProjection = true,
+            camera = false,
+            mic = _uiState.value.hasMicPermission,
+        )
+    }
+
+    fun stopScreenCapture() {
+        broadcastEngine.stopScreenCapture()
+        if (_uiState.value.activeSource == VideoSourceType.SCREEN_CAPTURE) {
+            _uiState.update { it.copy(activeSource = VideoSourceType.NONE) }
+        }
+        if (broadcastState.value !is BroadcastState.Live) {
+            BroadcastForegroundService.stop(getApplication())
+        }
+    }
+
+    fun setMediaSourceUri(uriString: String) {
+        broadcastEngine.setImageSourceUri(uriString)
+        broadcastEngine.setActiveSourceMode(isCamera = false, isImage = true)
+        _uiState.update {
+            it.copy(
+                mediaSourceUri = uriString,
+                activeSource = VideoSourceType.IMAGE_MEDIA,
+            )
+        }
+        appendLog(LogLevel.OK, "Local image source loaded into canvas.")
+    }
+
+    fun updateCameraFrame(bitmap: Bitmap) {
+        broadcastEngine.setCameraFrame(bitmap)
+    }
+
+    fun updateSourceTransform(transform: SourceTransform) {
+        _uiState.update { it.copy(sourceTransform = transform) }
+        broadcastEngine.currentTransform = transform
+    }
+
+    fun resetSourceTransform() {
+        updateSourceTransform(SourceTransform())
+        appendLog(LogLevel.INFO, "Source transform reset.")
+    }
+
+    // --- Facebook Live URL / Embed ---
+
+    fun updateFacebookInput(raw: String) {
+        val analysis = FacebookEmbedParser.analyze(raw)
+        _uiState.update {
+            it.copy(
+                facebookInput = raw,
+                facebookAnalysis = analysis,
+            )
+        }
+        viewModelScope.launch { repository.saveFacebookInput(raw) }
+    }
+
+    fun loadFacebookEmbedToStage() {
+        val analysis = _uiState.value.facebookAnalysis
+        val url = analysis.pluginEmbedUrl
+        if (!analysis.canAttemptWebView || url == null) {
+            _uiState.update {
+                it.copy(statusBanner = analysis.summary.ifBlank { "Enter a valid Facebook Live URL or iframe first." })
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                facebookEmbedLoadedUrl = url,
+                activeSource = VideoSourceType.FACEBOOK_EMBED,
+            )
+        }
+        broadcastEngine.setActiveSourceMode(isCamera = false, isImage = false)
+        appendLog(LogLevel.WARN, "Facebook embed loaded in sandboxed WebView (subject to X-Frame-Options/login limits).")
+    }
+
+    // --- Layers ---
+
+    fun selectLayer(id: String?) {
+        _uiState.update { it.copy(selectedLayerId = id) }
+    }
+
+    fun addLayer(type: LayerType, imageUriString: String? = null) {
+        val count = _uiState.value.layers.size + 1
+        val newLayer = when (type) {
+            LayerType.TEXT -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Text $count",
+                type = type,
+                text = "Live Title",
+                fontSizeSp = 22f,
+                bgColorArgb = 0xCC0A0D12L,
+                textColorArgb = 0xFFFFFFFFL,
+                offsetX = 0f,
+                offsetY = 0.0f,
+            )
+            LayerType.LOWER_THIRD -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Lower Third $count",
+                type = type,
+                text = "Presenter Name",
+                subtitle = "Live Studio Pro • Direct RTMP",
+                fontSizeSp = 16f,
+                bgColorArgb = 0xE00A0D12L,
+                accentColorArgb = 0xFF00D4FFL,
+                offsetX = -0.10f,
+                offsetY = 0.30f,
+            )
+            LayerType.WATERMARK -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Watermark $count",
+                type = type,
+                text = "@LIVE_CHANNEL",
+                fontSizeSp = 12f,
+                opacity = 0.65f,
+                bgColorArgb = 0x800A0D12L,
+                offsetX = 0.28f,
+                offsetY = 0.36f,
+                scale = 0.9f,
+            )
+            LayerType.LOGO -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Logo $count",
+                type = type,
+                imageUriString = imageUriString,
+                offsetX = -0.32f,
+                offsetY = -0.32f,
+                scale = 0.9f,
+            )
+            LayerType.IMAGE -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Image $count",
+                type = type,
+                imageUriString = imageUriString,
+                offsetX = 0.16f,
+                offsetY = -0.12f,
+                scale = 0.85f,
+            )
+        }
+        val updated = _uiState.value.layers + newLayer
+        commitLayers(updated, selectId = newLayer.id)
+        appendLog(LogLevel.OK, "Added layer '${newLayer.name}'.")
+    }
+
+    fun updateLayer(updatedLayer: StudioLayer) {
+        val updated = _uiState.value.layers.map { if (it.id == updatedLayer.id) updatedLayer else it }
+        commitLayers(updated, selectId = _uiState.value.selectedLayerId)
+    }
+
+    fun transformLayerByGesture(
+        layerId: String,
+        deltaOffsetX: Float,
+        deltaOffsetY: Float,
+        zoomFactor: Float,
+        deltaRotationDeg: Float,
+    ) {
+        val list = _uiState.value.layers
+        val target = list.firstOrNull { it.id == layerId } ?: return
+        if (target.locked) return
+        val next = target.copy(
+            offsetX = (target.offsetX + deltaOffsetX).coerceIn(-0.48f, 0.48f),
+            offsetY = (target.offsetY + deltaOffsetY).coerceIn(-0.48f, 0.48f),
+            scale = (target.scale * zoomFactor).coerceIn(0.25f, 3.2f),
+            rotationDeg = ((target.rotationDeg + deltaRotationDeg + 180f) % 360f + 360f) % 360f - 180f,
+        )
+        commitLayers(list.map { if (it.id == layerId) next else it }, selectId = layerId)
+    }
+
+    fun toggleLayerVisibility(id: String) {
+        val updated = _uiState.value.layers.map { if (it.id == id) it.copy(visible = !it.visible) else it }
+        commitLayers(updated, selectId = _uiState.value.selectedLayerId)
+    }
+
+    fun toggleLayerLock(id: String) {
+        val updated = _uiState.value.layers.map { if (it.id == id) it.copy(locked = !it.locked) else it }
+        commitLayers(updated, selectId = _uiState.value.selectedLayerId)
+    }
+
+    fun moveLayerOrder(id: String, moveUp: Boolean) {
+        val list = _uiState.value.layers.toMutableList()
+        val index = list.indexOfFirst { it.id == id }
+        if (index == -1) return
+        val newIndex = if (moveUp) index + 1 else index - 1
+        if (newIndex !in list.indices) return
+        val item = list.removeAt(index)
+        list.add(newIndex, item)
+        commitLayers(list, selectId = id)
+    }
+
+    fun duplicateLayer(id: String) {
+        val list = _uiState.value.layers
+        val src = list.firstOrNull { it.id == id } ?: return
+        val copy = src.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${src.name} Copy",
+            offsetX = (src.offsetX + 0.05f).coerceIn(-0.45f, 0.45f),
+            offsetY = (src.offsetY + 0.05f).coerceIn(-0.45f, 0.45f),
+            locked = false,
+        )
+        commitLayers(list + copy, selectId = copy.id)
+    }
+
+    fun deleteLayer(id: String) {
+        val updated = _uiState.value.layers.filterNot { it.id == id }
+        val nextSelected = if (_uiState.value.selectedLayerId == id) updated.lastOrNull()?.id else _uiState.value.selectedLayerId
+        commitLayers(updated, selectId = nextSelected)
+        appendLog(LogLevel.INFO, "Layer removed.")
+    }
+
+    private fun commitLayers(updated: List<StudioLayer>, selectId: String?) {
+        _uiState.update { it.copy(layers = updated, selectedLayerId = selectId) }
+        broadcastEngine.currentLayers = updated
+        viewModelScope.launch { repository.saveLayers(updated) }
+    }
+
+    // --- RTMP Settings & Connection Monitoring ---
+
+    fun updateRtmpSettings(settings: RtmpSettings) {
+        _uiState.update { it.copy(rtmpSettings = settings) }
+        viewModelScope.launch { repository.saveRtmpSettings(settings) }
+    }
+
+    fun applyFacebookRtmpsPreset() {
+        val updated = _uiState.value.rtmpSettings.copy(
+            serverUrl = RtmpSettings.DEFAULT_FACEBOOK_RTMP_URL,
+        )
+        updateRtmpSettings(updated)
+        appendLog(LogLevel.INFO, "Applied official Facebook Live RTMPS endpoint.")
+    }
+
+    fun testRtmpConnection() {
+        val url = _uiState.value.rtmpSettings.serverUrl.trim()
+        if (url.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    probeResult = ConnectionProbeResult(
+                        status = ProbeStatus.FAILED,
+                        summary = "Server URL is empty",
+                        details = "Enter an rtmp:// or rtmps:// endpoint first.",
+                    ),
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                probeResult = ConnectionProbeResult(
+                    status = ProbeStatus.TESTING,
+                    summary = "Opening socket & running RTMP handshake…",
+                ),
+            )
+        }
+        appendLog(LogLevel.INFO, "Testing real RTMP handshake with $url…")
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { broadcastEngine.testConnection(url) }
+            }
+            result.onSuccess { latency ->
+                _uiState.update {
+                    it.copy(
+                        probeResult = ConnectionProbeResult(
+                            status = ProbeStatus.REACHABLE,
+                            latencyMs = latency,
+                            summary = "Handshake OK (${latency} ms)",
+                            details = "Server accepted RTMP v3 handshake. Add your Stream Key and press Go Live to publish.",
+                        ),
+                    )
+                }
+                appendLog(LogLevel.OK, "RTMP probe succeeded in ${latency} ms.")
+            }.onFailure { err ->
+                val msg = err.message ?: err::class.simpleName ?: "Unknown error"
+                _uiState.update {
+                    it.copy(
+                        probeResult = ConnectionProbeResult(
+                            status = ProbeStatus.FAILED,
+                            summary = "Connection failed",
+                            details = msg,
+                        ),
+                    )
+                }
+                appendLog(LogLevel.ERROR, "RTMP probe failed: $msg")
+            }
+        }
+    }
+
+    fun toggleBroadcast() {
+        val current = broadcastState.value
+        if (current is BroadcastState.Live || current is BroadcastState.Connecting || current is BroadcastState.Preparing) {
+            broadcastEngine.stopBroadcast()
+            return
+        }
+
+        val state = _uiState.value
+        if (!state.rtmpSettings.isConfigured) {
+            _uiState.update {
+                it.copy(
+                    activeTab = StudioTab.STREAM,
+                    statusBanner = "Enter your RTMP Server URL and Stream Key to start broadcasting.",
+                )
+            }
+            appendLog(LogLevel.WARN, "Go Live tapped before RTMP endpoint & Stream Key were configured.")
+            return
+        }
+
+        val ctx = getApplication<Application>()
+        val isCamera = state.activeSource == VideoSourceType.CAMERA_BACK || state.activeSource == VideoSourceType.CAMERA_FRONT
+        BroadcastForegroundService.start(
+            context = ctx,
+            isStreaming = true,
+            mediaProjection = isScreenCaptureActive.value,
+            camera = isCamera && state.hasCameraPermission,
+            mic = state.hasMicPermission && state.rtmpSettings.audioEnabled,
+        )
+        broadcastEngine.startBroadcast(
+            settings = state.rtmpSettings,
+            format = state.outputFormat,
+            hasMicPermission = state.hasMicPermission,
+        )
+    }
+
+    fun clearLogs() {
+        _uiState.update { it.copy(logs = emptyList()) }
+    }
+
+    private fun appendLog(level: LogLevel, message: String) {
+        val entry = BroadcastLogEntry(
+            id = logSeq.getAndIncrement(),
+            timeText = timeFmt.format(Date()),
+            level = level,
+            message = message,
+        )
+        _uiState.update { current ->
+            val updated = (listOf(entry) + current.logs).take(60)
+            current.copy(logs = updated)
+        }
+    }
+
+    override fun onCleared() {
+        BroadcastForegroundService.onStopRequested = null
+        broadcastEngine.release()
+        super.onCleared()
+    }
+}

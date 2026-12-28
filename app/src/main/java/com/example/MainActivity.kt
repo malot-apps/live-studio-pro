@@ -1,0 +1,164 @@
+package com.example
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.model.BroadcastState
+import com.example.model.LayerType
+import com.example.ui.StudioScreen
+import com.example.ui.StudioViewModel
+import com.example.ui.theme.LiveStudioProTheme
+
+class MainActivity : ComponentActivity() {
+
+    private val studioViewModel: StudioViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
+
+        setContent {
+            LiveStudioProTheme {
+                val uiState by studioViewModel.uiState.collectAsStateWithLifecycle()
+                val broadcastState by studioViewModel.broadcastState.collectAsStateWithLifecycle()
+                val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
+                val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()
+
+                var pendingLayerImageType by remember { mutableStateOf<LayerType?>(null) }
+
+                // Sync runtime permissions on launch
+                LaunchedEffect(Unit) {
+                    studioViewModel.updatePermissionStates(
+                        cameraGranted = hasPermission(Manifest.permission.CAMERA),
+                        micGranted = hasPermission(Manifest.permission.RECORD_AUDIO),
+                    )
+                }
+
+                // Keep screen awake during live broadcast or active screen capture
+                val keepAwake = broadcastState is BroadcastState.Live || isScreenCaptureActive
+                DisposableEffect(keepAwake) {
+                    if (keepAwake) {
+                        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose {
+                        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
+
+                val permissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions(),
+                ) { results ->
+                    studioViewModel.updatePermissionStates(
+                        cameraGranted = results[Manifest.permission.CAMERA] ?: hasPermission(Manifest.permission.CAMERA),
+                        micGranted = results[Manifest.permission.RECORD_AUDIO] ?: hasPermission(Manifest.permission.RECORD_AUDIO),
+                    )
+                }
+
+                val screenCaptureLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult(),
+                ) { result ->
+                    val data = result.data
+                    if (result.resultCode == Activity.RESULT_OK && data != null) {
+                        studioViewModel.onScreenCaptureResult(result.resultCode, data)
+                    }
+                }
+
+                // Zero-permission Android Photo Picker for image source & logo/image layers
+                val mediaSourcePicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia(),
+                ) { uri ->
+                    uri?.let { studioViewModel.setMediaSourceUri(it.toString()) }
+                }
+
+                val layerImagePicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickVisualMedia(),
+                ) { uri ->
+                    val type = pendingLayerImageType
+                    pendingLayerImageType = null
+                    if (uri != null && type != null) {
+                        val selectedLayer = uiState.layers.firstOrNull { it.id == uiState.selectedLayerId }
+                        if (selectedLayer != null && selectedLayer.type == type && selectedLayer.imageUriString != null) {
+                            studioViewModel.updateLayer(selectedLayer.copy(imageUriString = uri.toString()))
+                        } else {
+                            studioViewModel.addLayer(type, imageUriString = uri.toString())
+                        }
+                    } else if (type != null) {
+                        studioViewModel.addLayer(type, imageUriString = null)
+                    }
+                }
+
+                fun requestCapturePermissionsThenScreen() {
+                    val perms = buildList {
+                        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        ) {
+                            add(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                    if (perms.isNotEmpty()) {
+                        permissionLauncher.launch(perms.toTypedArray())
+                    }
+                    val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
+                }
+
+                StudioScreen(
+                    uiState = uiState,
+                    broadcastState = broadcastState,
+                    screenPreviewBitmap = screenPreviewBitmap,
+                    isScreenCaptureActive = isScreenCaptureActive,
+                    viewModel = studioViewModel,
+                    onRequestScreenCapture = { requestCapturePermissionsThenScreen() },
+                    onRequestCameraPermission = {
+                        val perms = buildList {
+                            add(Manifest.permission.CAMERA)
+                            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+                        }
+                        permissionLauncher.launch(perms.toTypedArray())
+                    },
+                    onPickMediaImage = {
+                        mediaSourcePicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onPickImageForLayer = { type ->
+                        pendingLayerImageType = type
+                        layerImagePicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+}

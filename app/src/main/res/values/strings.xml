@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Live Studio Pro</string>
+    <string name="channel_broadcast_name">Live Broadcast Engine</string>
+    <string name="channel_broadcast_desc">Keeps screen capture and RTMP streaming active while broadcasting.</string>
+    <string name="notif_broadcast_title">Live Studio Pro is active</string>
+    <string name="notif_broadcast_streaming">Broadcasting live to RTMP endpoint</string>
+    <string name="notif_broadcast_capturing">Screen capture session running</string>
+    <string name="notif_action_stop">Stop</string>
+</resources>

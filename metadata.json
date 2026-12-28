@@ -1,0 +1,6 @@
+{
+  "name": "Live Studio Pro",
+  "description": "Mobile OBS-style live streaming studio with on-device compositing, screen & camera capture, overlays, and direct RTMP/RTMPS publishing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

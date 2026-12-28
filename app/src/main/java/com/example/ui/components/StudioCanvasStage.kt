@@ -1,0 +1,711 @@
+package com.example.ui.components
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.view.ViewGroup
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import coil.compose.AsyncImage
+import com.example.R
+import com.example.model.LayerType
+import com.example.model.OutputFormat
+import com.example.model.SourceTransform
+import com.example.model.StudioLayer
+import com.example.model.VideoSourceType
+import com.example.ui.theme.ConsoleBorder
+import com.example.ui.theme.ConsoleSurface
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.SignalAmber
+import com.example.ui.theme.SignalCyan
+import com.example.ui.theme.StudioTextPrimary
+import com.example.ui.theme.StudioTextSecondary
+import com.example.util.FacebookEmbedParser
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
+
+/**
+ * Interactive OBS-style preview & compositing stage.
+ * Renders the active real source (Screen Capture, CameraX, Image, or Facebook WebView)
+ * with crop/zoom/pan/rotate/flip transforms and draggable, pinch-zoomable, rotatable overlay layers.
+ */
+@Composable
+fun StudioCanvasStage(
+    outputFormat: OutputFormat,
+    activeSource: VideoSourceType,
+    screenPreviewBitmap: Bitmap?,
+    mediaSourceUri: String?,
+    facebookEmbedUrl: String?,
+    hasCameraPermission: Boolean,
+    sourceTransform: SourceTransform,
+    layers: List<StudioLayer>,
+    selectedLayerId: String?,
+    showSafeGrid: Boolean,
+    isFullscreen: Boolean,
+    onSelectLayer: (String?) -> Unit,
+    onTransformLayer: (layerId: String, dx: Float, dy: Float, zoom: Float, rotDeg: Float) -> Unit,
+    onCameraFrame: (Bitmap) -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(ObsidianBg)
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { onSelectLayer(null) })
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        val density = LocalDensity.current
+        val padPx = with(density) { (if (isFullscreen) 8.dp else 12.dp).toPx() }
+        val availW = (constraints.maxWidth - padPx * 2).coerceAtLeast(1f)
+        val availH = (constraints.maxHeight - padPx * 2).coerceAtLeast(1f)
+
+        val targetRatio = outputFormat.aspectRatio
+        val stageW: Float
+        val stageH: Float
+        if (availW / availH > targetRatio) {
+            stageH = availH
+            stageW = stageH * targetRatio
+        } else {
+            stageW = availW
+            stageH = stageW / targetRatio
+        }
+
+        val stageWDp = with(density) { stageW.toDp() }
+        val stageHDp = with(density) { stageH.toDp() }
+
+        Box(
+            modifier = Modifier
+                .size(width = stageWDp, height = stageHDp)
+                .clip(RoundedCornerShape(if (isFullscreen) 4.dp else 8.dp))
+                .background(ConsoleSurface)
+                .border(
+                    width = 1.dp,
+                    color = ConsoleBorder,
+                    shape = RoundedCornerShape(if (isFullscreen) 4.dp else 8.dp),
+                )
+                .clipToBounds()
+                .testTag("studio_canvas_stage"),
+        ) {
+            // 1. Video source viewport with live crop / zoom / pan / rotate / flip
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val cL = sourceTransform.cropLeft.coerceIn(0f, 0.42f)
+                        val cR = sourceTransform.cropRight.coerceIn(0f, 0.42f)
+                        val cT = sourceTransform.cropTop.coerceIn(0f, 0.42f)
+                        val cB = sourceTransform.cropBottom.coerceIn(0f, 0.42f)
+                        translationX = sourceTransform.panX * stageW
+                        translationY = sourceTransform.panY * stageH
+                        rotationZ = sourceTransform.rotationDeg
+                        val flipX = if (sourceTransform.flipHorizontal) -1f else 1f
+                        val cropBoostX = 1f / (1f - cL - cR).coerceAtLeast(0.16f)
+                        val cropBoostY = 1f / (1f - cT - cB).coerceAtLeast(0.16f)
+                        scaleX = flipX * sourceTransform.zoom.coerceIn(0.5f, 4f) * cropBoostX
+                        scaleY = sourceTransform.zoom.coerceIn(0.5f, 4f) * cropBoostY
+                    },
+            ) {
+                when (activeSource) {
+                    VideoSourceType.SCREEN_CAPTURE -> {
+                        if (screenPreviewBitmap != null && !screenPreviewBitmap.isRecycled) {
+                            Image(
+                                bitmap = screenPreviewBitmap.asImageBitmap(),
+                                contentDescription = "Live screen capture feed",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            StandbyCanvasBackdrop("Waiting for screen capture frames…")
+                        }
+                    }
+
+                    VideoSourceType.CAMERA_BACK, VideoSourceType.CAMERA_FRONT -> {
+                        if (hasCameraPermission) {
+                            CameraXLivePreview(
+                                useFrontCamera = activeSource == VideoSourceType.CAMERA_FRONT,
+                                onFrame = onCameraFrame,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            CameraPermissionPrompt(onRequestCameraPermission)
+                        }
+                    }
+
+                    VideoSourceType.IMAGE_MEDIA -> {
+                        if (!mediaSourceUri.isNullOrBlank()) {
+                            AsyncImage(
+                                model = mediaSourceUri,
+                                contentDescription = "Active image media source",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            StandbyCanvasBackdrop("Pick an image from Sources to load")
+                        }
+                    }
+
+                    VideoSourceType.FACEBOOK_EMBED -> {
+                        if (!facebookEmbedUrl.isNullOrBlank()) {
+                            FacebookSafeWebView(
+                                pluginUrl = facebookEmbedUrl,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            StandbyCanvasBackdrop("Load a valid Facebook Live URL or iframe")
+                        }
+                    }
+
+                    VideoSourceType.NONE -> {
+                        StandbyCanvasBackdrop("No video source active")
+                    }
+                }
+            }
+
+            // 1b. Visual crop matte mask if user applied edge crops to source
+            if (sourceTransform.cropLeft > 0f || sourceTransform.cropRight > 0f ||
+                sourceTransform.cropTop > 0f || sourceTransform.cropBottom > 0f
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val l = sourceTransform.cropLeft * size.width
+                    val r = sourceTransform.cropRight * size.width
+                    val t = sourceTransform.cropTop * size.height
+                    val b = sourceTransform.cropBottom * size.height
+                    val matte = Color(0xCC0A0D12)
+                    if (l > 0f) drawRect(matte, Offset.Zero, androidx.compose.ui.geometry.Size(l, size.height))
+                    if (r > 0f) drawRect(matte, Offset(size.width - r, 0f), androidx.compose.ui.geometry.Size(r, size.height))
+                    if (t > 0f) drawRect(matte, Offset.Zero, androidx.compose.ui.geometry.Size(size.width, t))
+                    if (b > 0f) drawRect(matte, Offset(0f, size.height - b), androidx.compose.ui.geometry.Size(size.width, b))
+                }
+            }
+
+            // 2. Broadcast safe-area & rule-of-thirds overlay
+            if (showSafeGrid) {
+                SafeAreaGridOverlay(modifier = Modifier.fillMaxSize())
+            }
+
+            // 3. Draggable / zoomable / rotatable overlay layers
+            layers.filter { it.visible }.forEach { layer ->
+                InteractiveLayerNode(
+                    layer = layer,
+                    stageWidthPx = stageW,
+                    stageHeightPx = stageH,
+                    isSelected = layer.id == selectedLayerId,
+                    onSelect = { onSelectLayer(layer.id) },
+                    onTransform = { dx, dy, zoom, rot ->
+                        onTransformLayer(layer.id, dx, dy, zoom, rot)
+                    },
+                )
+            }
+
+            // 4. Compact resolution / format corner tag inside stage bezel
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = ObsidianBg.copy(alpha = 0.72f),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp),
+            ) {
+                Text(
+                    text = "${outputFormat.shortLabel} • ${outputFormat.width}×${outputFormat.height}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StudioTextSecondary,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+
+            // Honest notice chip when Facebook Embed WebView is active
+            if (activeSource == VideoSourceType.FACEBOOK_EMBED && !facebookEmbedUrl.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = ObsidianBg.copy(alpha = 0.84f),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(6.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = SignalAmber,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Preview only • WebView cannot bypass login/DRM limits",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SignalAmber,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StandbyCanvasBackdrop(subtitle: String) {
+    val previewPainter = if (LocalInspectionMode.current) {
+        painterResource(R.drawable.img_studio_standby_1798439449214)
+    } else {
+        null
+    }
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        AsyncImage(
+            model = R.drawable.img_studio_standby_1798439449214,
+            contentDescription = "Studio standby backdrop",
+            placeholder = previewPainter,
+            error = previewPainter,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .fillMaxSize()
+                .alpha(0.75f),
+        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
+        ) {
+            Text(
+                text = "STANDBY",
+                style = MaterialTheme.typography.labelMedium,
+                color = SignalCyan.copy(alpha = 0.85f),
+                letterSpacing = 2.sp,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = StudioTextSecondary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CameraPermissionPrompt(onRequest: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ConsoleSurface),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(16.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Videocam,
+                contentDescription = null,
+                tint = SignalCyan,
+                modifier = Modifier.size(32.dp),
+            )
+            Text(
+                text = "Camera permission needed",
+                style = MaterialTheme.typography.titleSmall,
+                color = StudioTextPrimary,
+            )
+            Surface(
+                onClick = onRequest,
+                shape = RoundedCornerShape(8.dp),
+                color = SignalCyan,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("grant_camera_button"),
+            ) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 16.dp)) {
+                    Text(
+                        text = "Enable Camera",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ObsidianBg,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SafeAreaGridOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val gridColor = Color(0x33F0F4F8)
+        val safeColor = Color(0x4400D4FF)
+        // Rule of thirds
+        drawLine(gridColor, Offset(size.width / 3f, 0f), Offset(size.width / 3f, size.height), strokeWidth = 1f)
+        drawLine(gridColor, Offset(size.width * 2f / 3f, 0f), Offset(size.width * 2f / 3f, size.height), strokeWidth = 1f)
+        drawLine(gridColor, Offset(0f, size.height / 3f), Offset(size.width, size.height / 3f), strokeWidth = 1f)
+        drawLine(gridColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), strokeWidth = 1f)
+
+        // Action/title safe margin (90%)
+        val mX = size.width * 0.05f
+        val mY = size.height * 0.05f
+        drawRect(
+            color = safeColor,
+            topLeft = Offset(mX, mY),
+            size = androidx.compose.ui.geometry.Size(size.width - mX * 2, size.height - mY * 2),
+            style = Stroke(width = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))),
+        )
+    }
+}
+
+@Composable
+private fun InteractiveLayerNode(
+    layer: StudioLayer,
+    stageWidthPx: Float,
+    stageHeightPx: Float,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onTransform: (dx: Float, dy: Float, zoom: Float, rotDeg: Float) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize(),
+        contentAlignment = Alignment.Center,
+    ) {
+        val selectionBorder = if (isSelected) {
+            Modifier.border(
+                width = 1.5.dp,
+                color = if (layer.locked) SignalAmber else SignalCyan,
+                shape = RoundedCornerShape(6.dp),
+            )
+        } else {
+            Modifier
+        }
+
+        Box(
+            modifier = Modifier
+                .offset {
+                    IntOffset(
+                        x = (layer.offsetX * stageWidthPx).roundToInt(),
+                        y = (layer.offsetY * stageHeightPx).roundToInt(),
+                    )
+                }
+                .graphicsLayer {
+                    scaleX = layer.scale.coerceIn(0.25f, 3.2f)
+                    scaleY = layer.scale.coerceIn(0.25f, 3.2f)
+                    rotationZ = layer.rotationDeg
+                    alpha = layer.opacity.coerceIn(0f, 1f)
+                }
+                .then(selectionBorder)
+                .pointerInput(layer.id, layer.locked) {
+                    detectTapGestures(onTap = { onSelect() })
+                }
+                .pointerInput(layer.id, layer.locked, stageWidthPx, stageHeightPx) {
+                    if (!layer.locked) {
+                        detectTransformGestures { _, pan, zoom, rotation ->
+                            onSelect()
+                            onTransform(
+                                pan.x / stageWidthPx.coerceAtLeast(1f),
+                                pan.y / stageHeightPx.coerceAtLeast(1f),
+                                zoom,
+                                rotation,
+                            )
+                        }
+                    }
+                }
+                .padding(3.dp),
+        ) {
+            when (layer.type) {
+                LayerType.TEXT, LayerType.WATERMARK -> {
+                    val text = layer.text.ifBlank { if (layer.type == LayerType.WATERMARK) "LIVE STUDIO" else "Text" }
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (layer.showBackground) {
+                                    Modifier
+                                        .background(Color(layer.bgColorArgb), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                } else {
+                                    Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                },
+                            ),
+                    ) {
+                        Text(
+                            text = text,
+                            color = Color(layer.textColorArgb),
+                            fontSize = (layer.fontSizeSp * 0.72f).coerceIn(9f, 32f).sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                        )
+                    }
+                }
+
+                LayerType.LOWER_THIRD -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .background(Color(layer.bgColorArgb), RoundedCornerShape(5.dp))
+                            .clip(RoundedCornerShape(5.dp)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(4.dp)
+                                .heightIn(min = 34.dp)
+                                .background(Color(layer.accentColorArgb)),
+                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = layer.text.ifBlank { "Live Broadcast" },
+                                color = Color(layer.textColorArgb),
+                                fontSize = (layer.fontSizeSp * 0.72f).coerceIn(10f, 22f).sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            if (layer.subtitle.isNotBlank()) {
+                                Text(
+                                    text = layer.subtitle,
+                                    color = Color(0xFFB4C6DA),
+                                    fontSize = (layer.fontSizeSp * 0.48f).coerceIn(8f, 14f).sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                LayerType.LOGO, LayerType.IMAGE -> {
+                    val side = if (layer.type == LayerType.LOGO) 56.dp else 96.dp
+                    if (!layer.imageUriString.isNullOrBlank()) {
+                        AsyncImage(
+                            model = layer.imageUriString,
+                            contentDescription = layer.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(side)
+                                .clip(RoundedCornerShape(6.dp)),
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(side)
+                                .background(Color(layer.accentColorArgb).copy(alpha = 0.85f), RoundedCornerShape(8.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (layer.type == LayerType.LOGO) "LOGO" else "IMG",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 6.dp, y = (-6).dp)
+                        .size(14.dp)
+                        .background(if (layer.locked) SignalAmber else SignalCyan, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (layer.locked) {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = "Locked",
+                            tint = ObsidianBg,
+                            modifier = Modifier.size(9.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraXLivePreview(
+    useFrontCamera: Boolean,
+    onFrame: (Bitmap) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val previewView = remember {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(useFrontCamera, lifecycleOwner) {
+        val future = ProcessCameraProvider.getInstance(context)
+        val listener = Runnable {
+            runCatching {
+                val provider = future.get()
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+                analysis.setAnalyzer(executor) { proxy ->
+                    runCatching {
+                        val bmp = proxy.toBitmap()
+                        onFrame(bmp)
+                    }
+                    proxy.close()
+                }
+                val selector = if (useFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
+            }
+        }
+        future.addListener(listener, ContextCompat.getMainExecutor(context))
+        onDispose {
+            runCatching { future.get().unbindAll() }
+        }
+    }
+
+    AndroidView(factory = { previewView }, modifier = modifier)
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun FacebookSafeWebView(
+    pluginUrl: String,
+    modifier: Modifier = Modifier,
+) {
+    var loadError by remember(pluginUrl) { mutableStateOf<String?>(null) }
+    val safeHtml = remember(pluginUrl) { FacebookEmbedParser.buildSafeEmbedHtml(pluginUrl) }
+
+    Box(modifier = modifier) {
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        mediaPlaybackRequiresUserGesture = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        allowFileAccess = false
+                        allowContentAccess = false
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?,
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                loadError = error?.description?.toString() ?: "Unable to load Facebook embed."
+                            }
+                        }
+                    }
+                    loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+                }
+            },
+            update = { webView ->
+                webView.loadDataWithBaseURL("https://www.facebook.com", safeHtml, "text/html", "utf-8", null)
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+        loadError?.let { err ->
+            Surface(
+                color = ObsidianBg.copy(alpha = 0.9f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(16.dp),
+            ) {
+                Text(
+                    text = "Facebook embed blocked or unreachable: $err",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SignalAmber,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }
+}
