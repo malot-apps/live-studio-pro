@@ -71,15 +71,6 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val permissionLauncher = rememberLauncherForActivityResult(
-                    contract = ActivityResultContracts.RequestMultiplePermissions(),
-                ) { results ->
-                    studioViewModel.updatePermissionStates(
-                        cameraGranted = results[Manifest.permission.CAMERA] ?: hasPermission(Manifest.permission.CAMERA),
-                        micGranted = results[Manifest.permission.RECORD_AUDIO] ?: hasPermission(Manifest.permission.RECORD_AUDIO),
-                    )
-                }
-
                 val screenCaptureLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult(),
                 ) { result ->
@@ -89,11 +80,35 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                var pendingScreenCaptureAfterPerms by remember { mutableStateOf(false) }
+
+                val permissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestMultiplePermissions(),
+                ) { results ->
+                    studioViewModel.updatePermissionStates(
+                        cameraGranted = results[Manifest.permission.CAMERA] ?: hasPermission(Manifest.permission.CAMERA),
+                        micGranted = results[Manifest.permission.RECORD_AUDIO] ?: hasPermission(Manifest.permission.RECORD_AUDIO),
+                    )
+                    if (pendingScreenCaptureAfterPerms) {
+                        pendingScreenCaptureAfterPerms = false
+                        val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
+                    }
+                }
+
                 // Zero-permission Android Photo Picker for image source & logo/image layers
                 val mediaSourcePicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia(),
                 ) { uri ->
-                    uri?.let { studioViewModel.setMediaSourceUri(it.toString()) }
+                    uri?.let {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                it,
+                                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
+                        studioViewModel.setMediaSourceUri(it.toString())
+                    }
                 }
 
                 val layerImagePicker = rememberLauncherForActivityResult(
@@ -102,6 +117,12 @@ class MainActivity : ComponentActivity() {
                     val type = pendingLayerImageType
                     pendingLayerImageType = null
                     if (uri != null && type != null) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                uri,
+                                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
                         val selectedLayer = uiState.layers.firstOrNull { it.id == uiState.selectedLayerId }
                         if (selectedLayer != null && selectedLayer.type == type && selectedLayer.imageUriString != null) {
                             studioViewModel.updateLayer(selectedLayer.copy(imageUriString = uri.toString()))
@@ -123,10 +144,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (perms.isNotEmpty()) {
+                        pendingScreenCaptureAfterPerms = true
                         permissionLauncher.launch(perms.toTypedArray())
+                    } else {
+                        val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                        screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
                     }
-                    val projectionMgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    screenCaptureLauncher.launch(projectionMgr.createScreenCaptureIntent())
                 }
 
                 StudioScreen(

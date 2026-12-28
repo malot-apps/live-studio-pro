@@ -121,4 +121,35 @@ class LiveStudioCoreTest {
         assertFalse(res.canAttemptWebView)
         assertEquals(FacebookInputType.INVALID, res.inputType)
     }
+
+    @Test
+    fun `RtmpException marks invalid url and missing key as non-retryable`() {
+        val badScheme = try {
+            RtmpClient.parseUrl("http://example.com/live", "key")
+            null
+        } catch (e: RtmpException) {
+            e
+        }
+        assertNotNull(badScheme)
+        assertFalse(badScheme!!.isRetryable)
+
+        val missingKey = try {
+            RtmpClient.parseUrl("rtmps://live-api-s.facebook.com:443/rtmp/", "")
+            null
+        } catch (e: RtmpException) {
+            e
+        }
+        assertNotNull(missingKey)
+        assertFalse(missingKey!!.isRetryable)
+    }
+
+    @Test
+    fun `OutputFormat dimensions match expected aspect ratios`() {
+        com.example.model.OutputFormat.entries.forEach { fmt ->
+            val computed = fmt.width.toFloat() / fmt.height.toFloat()
+            assertEquals(fmt.aspectRatio, computed, 0.01f)
+            assertEquals(0, fmt.width % 2)
+            assertEquals(0, fmt.height % 2)
+        }
+    }
 }

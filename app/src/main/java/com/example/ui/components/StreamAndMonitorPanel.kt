@@ -160,6 +160,12 @@ fun StreamPanel(
                             .testTag("rtmp_key_input"),
                     )
 
+                    Text(
+                        text = "Protected at rest with Android Keystore (AES-256-GCM). Redacted from diagnostic logs.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = SignalEmerald,
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -172,6 +178,22 @@ fun StreamPanel(
                         Switch(
                             checked = rtmpSettings.audioEnabled,
                             onCheckedChange = { onUpdateSettings(rtmpSettings.copy(audioEnabled = it)) },
+                            colors = SwitchDefaults.colors(checkedTrackColor = SignalCyan),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column {
+                            Text("Auto-Reconnect on Drop", style = MaterialTheme.typography.bodySmall, color = StudioTextPrimary)
+                            Text("Exponential backoff (up to 5 retries)", style = MaterialTheme.typography.labelSmall, color = StudioTextSecondary)
+                        }
+                        Switch(
+                            checked = rtmpSettings.autoReconnect,
+                            onCheckedChange = { onUpdateSettings(rtmpSettings.copy(autoReconnect = it)) },
                             colors = SwitchDefaults.colors(checkedTrackColor = SignalCyan),
                         )
                     }

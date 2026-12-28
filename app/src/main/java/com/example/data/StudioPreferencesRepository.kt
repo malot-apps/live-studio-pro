@@ -28,24 +28,33 @@ class StudioPreferencesRepository(private val context: Context) {
 
     private object Keys {
         val RTMP_URL = stringPreferencesKey("rtmp_server_url")
-        val STREAM_KEY = stringPreferencesKey("rtmp_stream_key")
+        val STREAM_KEY_ENC = stringPreferencesKey("rtmp_stream_key_enc")
+        val LEGACY_STREAM_KEY = stringPreferencesKey("rtmp_stream_key")
         val VIDEO_BITRATE = intPreferencesKey("video_bitrate_kbps")
         val FPS = intPreferencesKey("fps")
         val AUDIO_BITRATE = intPreferencesKey("audio_bitrate_kbps")
         val AUDIO_ENABLED = booleanPreferencesKey("audio_enabled")
+        val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val OUTPUT_FORMAT = stringPreferencesKey("output_format")
         val FACEBOOK_INPUT = stringPreferencesKey("facebook_input")
         val LAYERS_JSON = stringPreferencesKey("layers_json")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
+        val encrypted = prefs[Keys.STREAM_KEY_ENC].orEmpty()
+        val decryptedKey = if (encrypted.isNotEmpty()) {
+            SecureKeyStore.decrypt(encrypted)
+        } else {
+            prefs[Keys.LEGACY_STREAM_KEY].orEmpty()
+        }
         val rtmp = RtmpSettings(
             serverUrl = prefs[Keys.RTMP_URL] ?: RtmpSettings.DEFAULT_FACEBOOK_RTMP_URL,
-            streamKey = prefs[Keys.STREAM_KEY].orEmpty(),
+            streamKey = decryptedKey,
             videoBitrateKbps = prefs[Keys.VIDEO_BITRATE] ?: 2500,
             fps = prefs[Keys.FPS] ?: 30,
             audioBitrateKbps = prefs[Keys.AUDIO_BITRATE] ?: 128,
             audioEnabled = prefs[Keys.AUDIO_ENABLED] ?: true,
+            autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
         )
         val format = OutputFormat.fromId(prefs[Keys.OUTPUT_FORMAT])
         val fbInput = prefs[Keys.FACEBOOK_INPUT].orEmpty()
@@ -64,13 +73,20 @@ class StudioPreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveRtmpSettings(settings: RtmpSettings) {
+        val encryptedKey = if (settings.streamKey.isNotEmpty()) {
+            SecureKeyStore.encrypt(settings.streamKey)
+        } else {
+            ""
+        }
         context.studioDataStore.edit { prefs ->
             prefs[Keys.RTMP_URL] = settings.serverUrl
-            prefs[Keys.STREAM_KEY] = settings.streamKey
+            prefs[Keys.STREAM_KEY_ENC] = encryptedKey
+            prefs.remove(Keys.LEGACY_STREAM_KEY)
             prefs[Keys.VIDEO_BITRATE] = settings.videoBitrateKbps
             prefs[Keys.FPS] = settings.fps
             prefs[Keys.AUDIO_BITRATE] = settings.audioBitrateKbps
             prefs[Keys.AUDIO_ENABLED] = settings.audioEnabled
+            prefs[Keys.AUTO_RECONNECT] = settings.autoReconnect
         }
     }
 

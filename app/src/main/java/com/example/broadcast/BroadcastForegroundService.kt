@@ -42,14 +42,18 @@ class BroadcastForegroundService : Service() {
             }
             ACTION_START_PROJECTION, ACTION_START_STREAM -> {
                 val includeProjection = intent.getBooleanExtra(EXTRA_MEDIA_PROJECTION, false)
-                val includeCamera = intent.getBooleanExtra(EXTRA_CAMERA, false)
-                val includeMic = intent.getBooleanExtra(EXTRA_MIC, false)
+                val includeCamera = intent.getBooleanExtra(EXTRA_CAMERA, false) &&
+                    ContextCompat.checkSelfPermission(this, android.Manifest.permission.CAMERA) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
+                val includeMic = intent.getBooleanExtra(EXTRA_MIC, false) &&
+                    ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) ==
+                    android.content.pm.PackageManager.PERMISSION_GRANTED
                 val isStreaming = intent.action == ACTION_START_STREAM
 
                 val notif = buildNotification(isStreaming)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     var type = 0
-                    if (includeProjection && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (includeProjection) {
                         type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                     }
                     if (includeCamera && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -59,19 +63,18 @@ class BroadcastForegroundService : Service() {
                         type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     }
                     if (type == 0) {
-                        type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                     }
-                    runCatching {
+                    try {
                         startForeground(NOTIFICATION_ID, notif, type)
-                    }.onFailure {
-                        // Fallback if system rejects a specific type flag (e.g. missing runtime mic/cam permission)
-                        runCatching {
-                            startForeground(
-                                NOTIFICATION_ID,
-                                notif,
-                                if (includeProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0,
-                            )
+                    } catch (_: SecurityException) {
+                        // Last-resort safe fallback for Android 14+ when system revokes a sensor/projection flag
+                        val fallbackType = if (includeProjection) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        } else {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                         }
+                        runCatching { startForeground(NOTIFICATION_ID, notif, fallbackType) }
                     }
                 } else {
                     startForeground(NOTIFICATION_ID, notif)

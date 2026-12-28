@@ -442,7 +442,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleBroadcast() {
         val current = broadcastState.value
-        if (current is BroadcastState.Live || current is BroadcastState.Connecting || current is BroadcastState.Preparing) {
+        if (current is BroadcastState.Live ||
+            current is BroadcastState.Connecting ||
+            current is BroadcastState.Reconnecting ||
+            current is BroadcastState.Preparing
+        ) {
             broadcastEngine.stopBroadcast()
             return
         }
@@ -480,11 +484,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun appendLog(level: LogLevel, message: String) {
+        val key = _uiState.value.rtmpSettings.streamKey
+        val safeMessage = if (key.length >= 4 && message.contains(key)) {
+            message.replace(key, "••••••••")
+        } else {
+            message
+        }
         val entry = BroadcastLogEntry(
             id = logSeq.getAndIncrement(),
             timeText = timeFmt.format(Date()),
             level = level,
-            message = message,
+            message = safeMessage,
         )
         _uiState.update { current ->
             val updated = (listOf(entry) + current.logs).take(60)

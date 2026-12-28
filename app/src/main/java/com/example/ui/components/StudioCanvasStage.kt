@@ -306,7 +306,7 @@ fun StudioCanvasStage(
                             modifier = Modifier.size(13.dp),
                         )
                         Text(
-                            text = "Preview only • WebView cannot bypass login/DRM limits",
+                            text = "Preview only • Not captured by RTMP stream",
                             style = MaterialTheme.typography.labelSmall,
                             color = SignalAmber,
                             maxLines = 1,
@@ -624,8 +624,20 @@ private fun CameraXLivePreview(
                     .build()
                 analysis.setAnalyzer(executor) { proxy ->
                     runCatching {
-                        val bmp = proxy.toBitmap()
-                        onFrame(bmp)
+                        val raw = proxy.toBitmap()
+                        val rot = proxy.imageInfo.rotationDegrees
+                        val oriented = if (rot != 0 || useFrontCamera) {
+                            val matrix = android.graphics.Matrix().apply {
+                                if (rot != 0) postRotate(rot.toFloat())
+                                if (useFrontCamera) postScale(-1f, 1f)
+                            }
+                            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true).also {
+                                if (it != raw) raw.recycle()
+                            }
+                        } else {
+                            raw
+                        }
+                        onFrame(oriented)
                     }
                     proxy.close()
                 }
@@ -641,6 +653,7 @@ private fun CameraXLivePreview(
         future.addListener(listener, ContextCompat.getMainExecutor(context))
         onDispose {
             runCatching { future.get().unbindAll() }
+            executor.shutdownNow()
         }
     }
 
@@ -655,6 +668,9 @@ private fun FacebookSafeWebView(
 ) {
     var loadError by remember(pluginUrl) { mutableStateOf<String?>(null) }
     val safeHtml = remember(pluginUrl) { FacebookEmbedParser.buildSafeEmbedHtml(pluginUrl) }
+    val allowedHosts = remember {
+        setOf("facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com", "fb.watch", "www.fb.watch")
+    }
 
     Box(modifier = modifier) {
         AndroidView(
@@ -671,8 +687,23 @@ private fun FacebookSafeWebView(
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         allowFileAccess = false
                         allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        savePassword = false
+                        @Suppress("DEPRECATION")
+                        saveFormData = false
                     }
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val uri = request?.url ?: return true
+                            val scheme = uri.scheme?.lowercase()
+                            val host = uri.host?.lowercase()
+                            // Allow only HTTPS navigation within Facebook domains
+                            return !(scheme == "https" && host != null && host in allowedHosts)
+                        }
+
                         override fun onReceivedError(
                             view: WebView?,
                             request: WebResourceRequest?,

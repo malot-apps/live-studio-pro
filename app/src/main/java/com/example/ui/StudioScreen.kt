@@ -366,7 +366,9 @@ private fun StudioTopBar(
     )
 
     val isLive = broadcastState is BroadcastState.Live
-    val isConnecting = broadcastState is BroadcastState.Connecting || broadcastState is BroadcastState.Preparing
+    val isConnecting = broadcastState is BroadcastState.Connecting ||
+        broadcastState is BroadcastState.Preparing ||
+        broadcastState is BroadcastState.Reconnecting
     val isError = broadcastState is BroadcastState.Error
 
     Surface(color = ConsoleSurface) {
@@ -415,6 +417,7 @@ private fun StudioTopBar(
                             text = when (broadcastState) {
                                 is BroadcastState.Live -> "LIVE ${formatUptime(broadcastState.uptimeSec)}"
                                 is BroadcastState.Connecting -> "CONNECTING"
+                                is BroadcastState.Reconnecting -> "RETRY ${broadcastState.retryInSec}s"
                                 is BroadcastState.Preparing -> "ENCODER"
                                 is BroadcastState.Stopping -> "STOPPING"
                                 is BroadcastState.Error -> "ERROR"
@@ -479,6 +482,7 @@ private fun StudioActionDock(
 ) {
     val isLive = broadcastState is BroadcastState.Live
     val isBusy = broadcastState is BroadcastState.Connecting ||
+        broadcastState is BroadcastState.Reconnecting ||
         broadcastState is BroadcastState.Preparing ||
         broadcastState is BroadcastState.Stopping
 
@@ -571,6 +575,7 @@ private fun StudioActionDock(
                     text = when {
                         isLive -> "STOP STREAM"
                         broadcastState is BroadcastState.Connecting -> "CONNECTING…"
+                        broadcastState is BroadcastState.Reconnecting -> "CANCEL (${broadcastState.retryInSec}s)"
                         broadcastState is BroadcastState.Preparing -> "STARTING…"
                         broadcastState is BroadcastState.Stopping -> "STOPPING…"
                         rtmpConfigured -> "GO LIVE"

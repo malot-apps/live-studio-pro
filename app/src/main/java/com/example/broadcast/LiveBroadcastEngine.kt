@@ -254,6 +254,71 @@ class LiveBroadcastEngine(
         format: OutputFormat,
         hasMicPermission: Boolean,
     ) {
+        val maxAttempts = if (settings.autoReconnect) 5 else 1
+        val retryDelaysSec = intArrayOf(2, 4, 8, 12, 15)
+        var attempt = 0
+        var lastErrorMsg = ""
+
+        while (running.get() && attempt < maxAttempts) {
+            attempt++
+            val result = executeSingleBroadcastSession(settings, format, hasMicPermission)
+            if (!running.get()) break
+
+            if (result == null) {
+                // Clean normal stop
+                break
+            }
+
+            lastErrorMsg = result.message ?: result::class.simpleName ?: "Unknown streaming error"
+            val retryable = (result as? RtmpException)?.isRetryable ?: true
+
+            if (!settings.autoReconnect || !retryable || attempt >= maxAttempts) {
+                onLog(LogLevel.ERROR, "Stream stopped: $lastErrorMsg")
+                _broadcastState.value = BroadcastState.Error(
+                    summary = if (retryable) "Broadcast disconnected" else "Broadcast rejected",
+                    details = lastErrorMsg,
+                )
+                break
+            }
+
+            val waitSec = retryDelaysSec.getOrElse(attempt - 1) { 15 }
+            val endpointLabel = runCatching {
+                val p = RtmpClient.parseUrl(settings.serverUrl, settings.streamKey)
+                "${p.host}:${p.port}"
+            }.getOrDefault(settings.serverUrl)
+            onLog(LogLevel.WARN, "Connection lost ($lastErrorMsg). Reconnecting attempt ${attempt + 1}/$maxAttempts in ${waitSec}s…")
+
+            for (secLeft in waitSec downTo 1) {
+                if (!running.get()) break
+                _broadcastState.value = BroadcastState.Reconnecting(
+                    endpoint = endpointLabel,
+                    attempt = attempt,
+                    maxAttempts = maxAttempts,
+                    retryInSec = secLeft,
+                    lastError = lastErrorMsg,
+                )
+                try {
+                    Thread.sleep(1000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+
+        running.set(false)
+        rtmpClient.close()
+        cleanupEncoders()
+        BroadcastForegroundService.stop(context)
+        if (_broadcastState.value !is BroadcastState.Error) {
+            _broadcastState.value = BroadcastState.Idle
+        }
+    }
+
+    private fun executeSingleBroadcastSession(
+        settings: RtmpSettings,
+        format: OutputFormat,
+        hasMicPermission: Boolean,
+    ): Exception? {
         val wantAudio = settings.audioEnabled && hasMicPermission
         val endpoint = settings.serverUrl.trim()
         try {
@@ -421,23 +486,16 @@ class LiveBroadcastEngine(
                     lastStatsFrames = curFrames
                 }
             }
-        } catch (e: InterruptedException) {
-            // Normal shutdown
+            return null
+        } catch (_: InterruptedException) {
+            return null
         } catch (e: Exception) {
-            val message = e.message ?: e::class.simpleName ?: "Unknown streaming error"
-            onLog(LogLevel.ERROR, "Stream error: $message")
-            _broadcastState.value = BroadcastState.Error(
-                summary = "Broadcast connection failed",
-                details = message,
-            )
+            return e
         } finally {
-            running.set(false)
             rtmpClient.close()
+            runCatching { audioThread?.interrupt() }
+            audioThread = null
             cleanupEncoders()
-            BroadcastForegroundService.stop(context)
-            if (_broadcastState.value !is BroadcastState.Error) {
-                _broadcastState.value = BroadcastState.Idle
-            }
         }
     }
 

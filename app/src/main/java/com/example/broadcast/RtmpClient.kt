@@ -13,7 +13,11 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.math.min
 
-class RtmpException(message: String, cause: Throwable? = null) : IOException(message, cause)
+class RtmpException(
+    message: String,
+    cause: Throwable? = null,
+    val isRetryable: Boolean = true,
+) : IOException(message, cause)
 
 data class ParsedRtmpUrl(
     val isTls: Boolean,
@@ -355,7 +359,7 @@ class RtmpClient(
                 if (cmd == "_error" && tx == expectedTx) {
                     val info = values.getOrNull(3) as? Map<*, *>
                     val desc = info?.get("description") ?: info?.get("code") ?: "Rejected by server"
-                    throw RtmpException("RTMP $commandName failed: $desc")
+                    throw RtmpException("RTMP $commandName failed: $desc", isRetryable = false)
                 }
                 if (cmd == "_result" && tx == expectedTx) {
                     val info = values.getOrNull(3) as? Map<*, *>
@@ -407,11 +411,14 @@ class RtmpClient(
                         code.contains("Failed", ignoreCase = true) ||
                         code.contains("Rejected", ignoreCase = true)
                     ) {
-                        throw RtmpException("Publish rejected ($code): $desc")
+                        throw RtmpException("Publish rejected ($code): $desc", isRetryable = false)
                     }
                 } else if (cmd == "_error") {
                     val info = values.getOrNull(3) as? Map<*, *>
-                    throw RtmpException("Publish error: ${info?.get("description") ?: "Invalid stream key or server error"}")
+                    throw RtmpException(
+                        "Publish error: ${info?.get("description") ?: "Invalid stream key or server error"}",
+                        isRetryable = false,
+                    )
                 }
             }
         }
@@ -561,15 +568,15 @@ class RtmpClient(
             val uri = try {
                 URI(cleaned)
             } catch (e: Exception) {
-                throw RtmpException("Invalid RTMP server URL syntax.", e)
+                throw RtmpException("Invalid RTMP server URL syntax.", e, isRetryable = false)
             }
             val scheme = uri.scheme?.lowercase()
             if (scheme != "rtmp" && scheme != "rtmps") {
-                throw RtmpException("URL must begin with rtmp:// or rtmps://")
+                throw RtmpException("URL must begin with rtmp:// or rtmps://", isRetryable = false)
             }
             val host = uri.host
             if (host.isNullOrBlank()) {
-                throw RtmpException("RTMP server URL is missing a valid hostname.")
+                throw RtmpException("RTMP server URL is missing a valid hostname.", isRetryable = false)
             }
             val isTls = scheme == "rtmps"
             val port = if (uri.port > 0) uri.port else if (isTls) 443 else 1935
@@ -577,7 +584,7 @@ class RtmpClient(
             val tcUrl = "$scheme://$host:$port/$app"
             val cleanKey = streamKey.trim()
             if (cleanKey.isEmpty()) {
-                throw RtmpException("Stream Key is required before broadcasting.")
+                throw RtmpException("Stream Key is required before broadcasting.", isRetryable = false)
             }
             return ParsedRtmpUrl(
                 isTls = isTls,

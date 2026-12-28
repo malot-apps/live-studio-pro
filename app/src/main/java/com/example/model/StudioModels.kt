@@ -124,6 +124,7 @@ data class RtmpSettings(
     val fps: Int = 30,
     val audioBitrateKbps: Int = 128,
     val audioEnabled: Boolean = true,
+    val autoReconnect: Boolean = true,
 ) {
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() &&
@@ -142,6 +143,14 @@ sealed interface BroadcastState {
     data class Preparing(val step: String) : BroadcastState
 
     data class Connecting(val endpoint: String) : BroadcastState
+
+    data class Reconnecting(
+        val endpoint: String,
+        val attempt: Int,
+        val maxAttempts: Int,
+        val retryInSec: Int,
+        val lastError: String,
+    ) : BroadcastState
 
     data class Live(
         val endpoint: String,
