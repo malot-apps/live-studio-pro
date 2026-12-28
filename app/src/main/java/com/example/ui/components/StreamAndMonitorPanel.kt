@@ -60,9 +60,14 @@ import com.example.model.ConnectionProbeResult
 import com.example.model.ConnectionStage
 import com.example.model.LogLevel
 import com.example.model.MediaStage
+import com.example.model.NetworkHealth
 import com.example.model.ProbeStatus
 import com.example.model.PublishStage
+import com.example.model.RecordedVideoItem
+import com.example.model.RecordingState
 import com.example.model.RtmpSettings
+import com.example.model.ScheduleAction
+import com.example.model.ScheduledStreamState
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurfaceHigh
 import com.example.ui.theme.ConsoleSurfaceHighest
@@ -84,10 +89,20 @@ fun StreamPanel(
     broadcastState: BroadcastState,
     probeResult: ConnectionProbeResult,
     logs: List<BroadcastLogEntry>,
+    networkHealth: NetworkHealth = NetworkHealth(),
+    recordingState: RecordingState = RecordingState(),
+    recordings: List<RecordedVideoItem> = emptyList(),
+    scheduledState: ScheduledStreamState = ScheduledStreamState(),
     onUpdateSettings: (RtmpSettings) -> Unit,
     onApplyFacebookPreset: () -> Unit,
     onTestConnection: () -> Unit,
     onClearLogs: () -> Unit,
+    onToggleRecording: () -> Unit = {},
+    onPlayRecording: (String) -> Unit = {},
+    onShareRecording: (String) -> Unit = {},
+    onDeleteRecording: (String) -> Unit = {},
+    onScheduleStream: (Int, ScheduleAction, String) -> Unit = { _, _, _ -> },
+    onCancelSchedule: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showStreamKey by remember { mutableStateOf(false) }
@@ -97,6 +112,11 @@ fun StreamPanel(
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Real Network Health Monitor
+        item {
+            NetworkHealthCard(networkHealth = networkHealth)
+        }
+
         // RTMP Endpoint & Stream Key Card
         item {
             Surface(
@@ -287,6 +307,27 @@ fun StreamPanel(
                     }
                 }
             }
+        }
+
+        // Local MP4 Recording (MediaMuxer)
+        item {
+            RecordingCard(
+                recordingState = recordingState,
+                recordings = recordings,
+                onToggleRecording = onToggleRecording,
+                onPlayRecording = onPlayRecording,
+                onShareRecording = onShareRecording,
+                onDeleteRecording = onDeleteRecording,
+            )
+        }
+
+        // Explicit Scheduled Stream / Record
+        item {
+            ScheduleStreamCard(
+                scheduledState = scheduledState,
+                onSchedule = onScheduleStream,
+                onCancelSchedule = onCancelSchedule,
+            )
         }
 
         // Live Pipeline Stages & Diagnostics Grid

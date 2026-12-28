@@ -147,6 +147,7 @@ data class PlaylistVideoItem(
     val width: Int = 0,
     val height: Int = 0,
     val rotationDeg: Int = 0,
+    val thumbnailPath: String? = null,
 ) {
     val displayWidth: Int
         get() = if (rotationDeg == 90 || rotationDeg == 270) height else width
@@ -197,12 +198,40 @@ data class VideoPlaybackState(
 enum class LayerType(val id: String, val label: String) {
     TEXT("text", "Text"),
     LOWER_THIRD("lower_third", "Lower Third"),
+    TICKER("ticker", "Ticker"),
     WATERMARK("watermark", "Watermark"),
     LOGO("logo", "Logo"),
     IMAGE("image", "Image Overlay");
 
     companion object {
         fun fromId(id: String?): LayerType = entries.firstOrNull { it.id == id } ?: TEXT
+    }
+}
+
+enum class LayerAnimation(val id: String, val label: String) {
+    NONE("none", "Static"),
+    PULSE("pulse", "Pulse"),
+    SLIDE_IN("slide", "Float"),
+    FADE_CYCLE("fade", "Breathe"),
+    SCROLL("scroll", "Scroll");
+
+    companion object {
+        fun fromId(id: String?): LayerAnimation = entries.firstOrNull { it.id == id } ?: NONE
+    }
+}
+
+enum class PipLayout(val id: String, val label: String, val shortLabel: String) {
+    NONE("none", "Single Source", "Single"),
+    CAM_BOTTOM_RIGHT("br", "PiP Bottom-Right", "PiP BR"),
+    CAM_BOTTOM_LEFT("bl", "PiP Bottom-Left", "PiP BL"),
+    CAM_TOP_RIGHT("tr", "PiP Top-Right", "PiP TR"),
+    CAM_TOP_LEFT("tl", "PiP Top-Left", "PiP TL"),
+    SIDE_BY_SIDE("split", "Side-by-Side Split", "Split");
+
+    val isEnabled: Boolean get() = this != NONE
+
+    companion object {
+        fun fromId(id: String?): PipLayout = entries.firstOrNull { it.id == id } ?: NONE
     }
 }
 
@@ -232,6 +261,88 @@ data class StudioLayer(
     val cropTop: Float = 0f,
     val cropRight: Float = 0f,
     val cropBottom: Float = 0f,
+    val animation: LayerAnimation = LayerAnimation.NONE,
+    val animationSpeed: Float = 1f,
+)
+
+@Immutable
+data class StudioScene(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val sourceType: VideoSourceType = VideoSourceType.NONE,
+    val pipLayout: PipLayout = PipLayout.NONE,
+    val pipScale: Float = 0.28f,
+    val outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
+    val sourceTransform: SourceTransform = SourceTransform(),
+    val layers: List<StudioLayer> = emptyList(),
+)
+
+@Immutable
+data class AudioMixSettings(
+    val micVolume: Float = 1f,
+    val mediaVolume: Float = 1f,
+    val bgmVolume: Float = 0.35f,
+    val masterMuted: Boolean = false,
+    val bgmUriString: String? = null,
+    val bgmTitle: String = "",
+    val bgmLoop: Boolean = true,
+    val bgmPlaying: Boolean = false,
+)
+
+@Immutable
+data class NetworkHealth(
+    val isConnected: Boolean = false,
+    val transportLabel: String = "Checking…",
+    val isMetered: Boolean = false,
+    val upstreamKbps: Int = 0,
+    val downstreamKbps: Int = 0,
+) {
+    val qualityLabel: String
+        get() = when {
+            !isConnected -> "OFFLINE"
+            upstreamKbps >= 5_000 -> "STRONG"
+            upstreamKbps >= 2_000 -> "GOOD"
+            upstreamKbps > 0 -> "LOW"
+            else -> "ONLINE"
+        }
+}
+
+@Immutable
+data class RecordingState(
+    val isRecording: Boolean = false,
+    val filePath: String = "",
+    val durationSec: Long = 0L,
+    val bytesWritten: Long = 0L,
+    val lastError: String = "",
+)
+
+@Immutable
+data class RecordedVideoItem(
+    val id: String,
+    val filePath: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val createdAtMs: Long,
+    val durationMs: Long = 0L,
+)
+
+enum class ScheduleAction(val id: String, val label: String) {
+    START_STREAM("stream", "Go Live"),
+    START_RECORD("record", "Start Recording"),
+    NOTIFY_ONLY("notify", "Notify Only");
+
+    companion object {
+        fun fromId(id: String?): ScheduleAction = entries.firstOrNull { it.id == id } ?: NOTIFY_ONLY
+    }
+}
+
+@Immutable
+data class ScheduledStreamState(
+    val isScheduled: Boolean = false,
+    val targetTimeMs: Long = 0L,
+    val remainingSec: Long = 0L,
+    val action: ScheduleAction = ScheduleAction.NOTIFY_ONLY,
+    val label: String = "",
 )
 
 @Immutable
@@ -461,9 +572,10 @@ data class ConnectionProbeResult(
 )
 
 enum class StudioTab(val label: String) {
+    SCENES("Scenes"),
     SOURCES("Sources"),
-    LAYERS("Layers"),
-    CANVAS("Canvas"),
+    GRAPHICS("Graphics"),
+    AUDIO("Audio"),
     STREAM("Stream"),
 }
 

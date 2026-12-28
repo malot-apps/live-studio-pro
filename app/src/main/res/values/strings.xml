@@ -5,5 +5,9 @@
     <string name="notif_broadcast_title">Live Studio Pro is active</string>
     <string name="notif_broadcast_streaming">Broadcasting live to RTMP endpoint</string>
     <string name="notif_broadcast_capturing">Screen capture session running</string>
+    <string name="notif_broadcast_recording">Recording MP4 locally on device</string>
     <string name="notif_action_stop">Stop</string>
+    <string name="channel_schedule_name">Scheduled Broadcasts</string>
+    <string name="channel_schedule_desc">Alerts when a scheduled Live Studio Pro broadcast countdown completes.</string>
+    <string name="notif_schedule_title">Scheduled broadcast ready</string>
 </resources>

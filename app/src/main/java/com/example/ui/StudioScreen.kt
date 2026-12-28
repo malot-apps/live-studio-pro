@@ -32,23 +32,28 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AspectRatio
+import androidx.compose.material.icons.outlined.AutoAwesomeMosaic
 import androidx.compose.material.icons.outlined.Cast
-import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Videocam
-import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.AutoAwesomeMosaic
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FiberManualRecord
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.GridOn
-import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,11 +83,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.BroadcastState
 import com.example.model.LayerType
+import com.example.model.NetworkHealth
+import com.example.model.RecordedVideoItem
+import com.example.model.RecordingState
 import com.example.model.StudioTab
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
-import com.example.ui.components.CanvasPanel
+import com.example.ui.components.AudioAndFormatPanel
 import com.example.ui.components.LayersPanel
+import com.example.ui.components.ScenesPanel
 import com.example.ui.components.SourcesPanel
 import com.example.ui.components.StreamPanel
 import com.example.ui.components.StudioCanvasStage
@@ -112,6 +121,12 @@ fun StudioScreen(
     onPickImageForLayer: (LayerType) -> Unit,
     videoPlaybackState: VideoPlaybackState = VideoPlaybackState(),
     onPickLocalVideos: () -> Unit = {},
+    networkHealth: NetworkHealth = NetworkHealth(),
+    recordingState: RecordingState = RecordingState(),
+    recordings: List<RecordedVideoItem> = emptyList(),
+    onPickBgmAudio: () -> Unit = {},
+    onPlayRecording: (String) -> Unit = {},
+    onShareRecording: (String) -> Unit = {},
 ) {
     // Back exits fullscreen preview before leaving app
     BackHandler(enabled = uiState.isFullscreenPreview) {
@@ -123,6 +138,8 @@ fun StudioScreen(
             uiState = uiState,
             broadcastState = broadcastState,
             screenPreviewBitmap = screenPreviewBitmap,
+            networkHealth = networkHealth,
+            recordingState = recordingState,
             viewModel = viewModel,
             onRequestCameraPermission = onRequestCameraPermission,
         )
@@ -153,6 +170,8 @@ fun StudioScreen(
                     StudioTopBar(
                         broadcastState = broadcastState,
                         activeSource = uiState.activeSource,
+                        networkHealth = networkHealth,
+                        recordingState = recordingState,
                         isFullscreen = false,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
@@ -174,15 +193,19 @@ fun StudioScreen(
                         onCameraFrame = viewModel::updateCameraFrame,
                         onRequestCameraPermission = onRequestCameraPermission,
                         onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
+                        pipLayout = uiState.pipLayout,
+                        pipScale = uiState.pipScale,
                         modifier = Modifier.weight(1f),
                     )
                     HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
                     StudioActionDock(
                         broadcastState = broadcastState,
+                        recordingState = recordingState,
                         isMicMuted = uiState.isMicMuted,
                         showSafeGrid = uiState.showSafeGrid,
                         rtmpConfigured = uiState.rtmpSettings.isConfigured,
                         onToggleBroadcast = viewModel::toggleBroadcast,
+                        onToggleRecording = viewModel::toggleRecording,
                         onToggleMic = viewModel::toggleMicMute,
                         onToggleGrid = viewModel::toggleSafeGrid,
                     )
@@ -192,7 +215,7 @@ fun StudioScreen(
 
                 Column(
                     modifier = Modifier
-                        .weight(0.9f)
+                        .weight(0.95f)
                         .fillMaxHeight()
                         .background(ConsoleSurface),
                 ) {
@@ -206,12 +229,18 @@ fun StudioScreen(
                         uiState = uiState,
                         broadcastState = broadcastState,
                         isScreenCaptureActive = isScreenCaptureActive,
+                        networkHealth = networkHealth,
+                        recordingState = recordingState,
+                        recordings = recordings,
                         viewModel = viewModel,
                         onRequestScreenCapture = onRequestScreenCapture,
                         onPickMediaImage = onPickMediaImage,
                         onPickImageForLayer = onPickImageForLayer,
                         videoPlaybackState = videoPlaybackState,
                         onPickLocalVideos = onPickLocalVideos,
+                        onPickBgmAudio = onPickBgmAudio,
+                        onPlayRecording = onPlayRecording,
+                        onShareRecording = onShareRecording,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -236,6 +265,8 @@ fun StudioScreen(
                     StudioTopBar(
                         broadcastState = broadcastState,
                         activeSource = uiState.activeSource,
+                        networkHealth = networkHealth,
+                        recordingState = recordingState,
                         isFullscreen = false,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
@@ -258,6 +289,8 @@ fun StudioScreen(
                         onCameraFrame = viewModel::updateCameraFrame,
                         onRequestCameraPermission = onRequestCameraPermission,
                         onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
+                        pipLayout = uiState.pipLayout,
+                        pipScale = uiState.pipScale,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.42f),
@@ -267,10 +300,12 @@ fun StudioScreen(
 
                     StudioActionDock(
                         broadcastState = broadcastState,
+                        recordingState = recordingState,
                         isMicMuted = uiState.isMicMuted,
                         showSafeGrid = uiState.showSafeGrid,
                         rtmpConfigured = uiState.rtmpSettings.isConfigured,
                         onToggleBroadcast = viewModel::toggleBroadcast,
+                        onToggleRecording = viewModel::toggleRecording,
                         onToggleMic = viewModel::toggleMicMute,
                         onToggleGrid = viewModel::toggleSafeGrid,
                     )
@@ -294,12 +329,18 @@ fun StudioScreen(
                             uiState = uiState,
                             broadcastState = broadcastState,
                             isScreenCaptureActive = isScreenCaptureActive,
+                            networkHealth = networkHealth,
+                            recordingState = recordingState,
+                            recordings = recordings,
                             viewModel = viewModel,
                             onRequestScreenCapture = onRequestScreenCapture,
                             onPickMediaImage = onPickMediaImage,
                             onPickImageForLayer = onPickImageForLayer,
                             videoPlaybackState = videoPlaybackState,
                             onPickLocalVideos = onPickLocalVideos,
+                            onPickBgmAudio = onPickBgmAudio,
+                            onPlayRecording = onPlayRecording,
+                            onShareRecording = onShareRecording,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -314,6 +355,8 @@ private fun FullscreenPreviewLayout(
     uiState: StudioUiState,
     broadcastState: BroadcastState,
     screenPreviewBitmap: Bitmap?,
+    networkHealth: NetworkHealth,
+    recordingState: RecordingState,
     viewModel: StudioViewModel,
     onRequestCameraPermission: () -> Unit,
 ) {
@@ -326,6 +369,8 @@ private fun FullscreenPreviewLayout(
         StudioTopBar(
             broadcastState = broadcastState,
             activeSource = uiState.activeSource,
+            networkHealth = networkHealth,
+            recordingState = recordingState,
             isFullscreen = true,
             onToggleFullscreen = { viewModel.toggleFullscreenPreview(false) },
         )
@@ -346,14 +391,18 @@ private fun FullscreenPreviewLayout(
             onCameraFrame = viewModel::updateCameraFrame,
             onRequestCameraPermission = onRequestCameraPermission,
             onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
+            pipLayout = uiState.pipLayout,
+            pipScale = uiState.pipScale,
             modifier = Modifier.weight(1f),
         )
         StudioActionDock(
             broadcastState = broadcastState,
+            recordingState = recordingState,
             isMicMuted = uiState.isMicMuted,
             showSafeGrid = uiState.showSafeGrid,
             rtmpConfigured = uiState.rtmpSettings.isConfigured,
             onToggleBroadcast = viewModel::toggleBroadcast,
+            onToggleRecording = viewModel::toggleRecording,
             onToggleMic = viewModel::toggleMicMute,
             onToggleGrid = viewModel::toggleSafeGrid,
         )
@@ -364,6 +413,8 @@ private fun FullscreenPreviewLayout(
 private fun StudioTopBar(
     broadcastState: BroadcastState,
     activeSource: VideoSourceType,
+    networkHealth: NetworkHealth,
+    recordingState: RecordingState,
     isFullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
 ) {
@@ -471,6 +522,32 @@ private fun StudioTopBar(
                 }
             }
 
+            if (recordingState.isRecording) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = TallyLiveDim,
+                    border = BorderStroke(1.dp, TallyLive),
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    Text(
+                        text = "REC ${recordingState.durationSec}s",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = TallyLive,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                    )
+                }
+            }
+
+            Icon(
+                imageVector = if (networkHealth.isConnected) Icons.Rounded.Wifi else Icons.Rounded.WifiOff,
+                contentDescription = "Network ${networkHealth.qualityLabel}",
+                tint = if (networkHealth.isConnected) SignalCyan else TallyLive,
+                modifier = Modifier
+                    .padding(horizontal = 4.dp)
+                    .size(18.dp),
+            )
+
             IconButton(
                 onClick = onToggleFullscreen,
                 modifier = Modifier.testTag("toggle_fullscreen_button"),
@@ -488,10 +565,12 @@ private fun StudioTopBar(
 @Composable
 private fun StudioActionDock(
     broadcastState: BroadcastState,
+    recordingState: RecordingState,
     isMicMuted: Boolean,
     showSafeGrid: Boolean,
     rtmpConfigured: Boolean,
     onToggleBroadcast: () -> Unit,
+    onToggleRecording: () -> Unit,
     onToggleMic: () -> Unit,
     onToggleGrid: () -> Unit,
 ) {
@@ -510,7 +589,7 @@ private fun StudioActionDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Mute Mic Toggle
+            // Mute Master Audio Toggle
             Surface(
                 onClick = onToggleMic,
                 shape = RoundedCornerShape(10.dp),
@@ -523,7 +602,7 @@ private fun StudioActionDock(
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = if (isMicMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                        contentDescription = if (isMicMuted) "Unmute microphone" else "Mute microphone",
+                        contentDescription = if (isMicMuted) "Unmute master audio" else "Mute master audio",
                         tint = if (isMicMuted) TallyLive else StudioTextPrimary,
                         modifier = Modifier.size(20.dp),
                     )
@@ -545,6 +624,26 @@ private fun StudioActionDock(
                         imageVector = Icons.Rounded.GridOn,
                         contentDescription = "Toggle safe-area grid",
                         tint = if (showSafeGrid) SignalCyan else StudioTextSecondary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+
+            // Local MP4 Record Toggle (works solo OR simultaneously while live!)
+            Surface(
+                onClick = onToggleRecording,
+                shape = RoundedCornerShape(10.dp),
+                color = if (recordingState.isRecording) TallyLive else ConsoleSurfaceHigh,
+                border = BorderStroke(1.dp, if (recordingState.isRecording) TallyLive else ConsoleBorder),
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("dock_record_button"),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (recordingState.isRecording) Icons.Rounded.Stop else Icons.Rounded.RadioButtonChecked,
+                        contentDescription = if (recordingState.isRecording) "Stop local recording" else "Start local MP4 recording",
+                        tint = if (recordingState.isRecording) StudioTextPrimary else TallyLive,
                         modifier = Modifier.size(20.dp),
                     )
                 }
@@ -668,15 +767,49 @@ private fun ActivePanelContent(
     uiState: StudioUiState,
     broadcastState: BroadcastState,
     isScreenCaptureActive: Boolean,
+    networkHealth: NetworkHealth,
+    recordingState: RecordingState,
+    recordings: List<RecordedVideoItem>,
     viewModel: StudioViewModel,
     onRequestScreenCapture: () -> Unit,
     onPickMediaImage: () -> Unit,
     onPickImageForLayer: (LayerType) -> Unit,
     videoPlaybackState: VideoPlaybackState,
     onPickLocalVideos: () -> Unit,
+    onPickBgmAudio: () -> Unit,
+    onPlayRecording: (String) -> Unit,
+    onShareRecording: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (uiState.activeTab) {
+        StudioTab.SCENES -> ScenesPanel(
+            scenes = uiState.scenes,
+            activeSceneId = uiState.activeSceneId,
+            activeSource = uiState.activeSource,
+            pipLayout = uiState.pipLayout,
+            pipScale = uiState.pipScale,
+            networkHealth = networkHealth,
+            recordingState = recordingState,
+            onSwitchScene = viewModel::switchScene,
+            onSaveCurrentToScene = viewModel::saveCurrentToScene,
+            onAddScene = viewModel::addScene,
+            onDuplicateScene = viewModel::duplicateScene,
+            onRenameScene = viewModel::renameScene,
+            onDeleteScene = viewModel::deleteScene,
+            onSetPipLayout = viewModel::setPipLayout,
+            onSetPipScale = viewModel::setPipScale,
+            onQuickSource = { src ->
+                if (src == VideoSourceType.HLS_STREAM) {
+                    viewModel.selectTab(StudioTab.SOURCES)
+                } else {
+                    viewModel.setActiveSource(src)
+                }
+            },
+            onQuickPickVideos = onPickLocalVideos,
+            onQuickScreenCapture = onRequestScreenCapture,
+            modifier = modifier,
+        )
+
         StudioTab.SOURCES -> SourcesPanel(
             activeSource = uiState.activeSource,
             isScreenCaptureActive = isScreenCaptureActive,
@@ -710,7 +843,7 @@ private fun ActivePanelContent(
             modifier = modifier,
         )
 
-        StudioTab.LAYERS -> LayersPanel(
+        StudioTab.GRAPHICS -> LayersPanel(
             layers = uiState.layers,
             selectedLayerId = uiState.selectedLayerId,
             onSelectLayer = viewModel::selectLayer,
@@ -725,10 +858,15 @@ private fun ActivePanelContent(
             modifier = modifier,
         )
 
-        StudioTab.CANVAS -> CanvasPanel(
+        StudioTab.AUDIO -> AudioAndFormatPanel(
+            audioMix = uiState.audioMix,
             outputFormat = uiState.outputFormat,
             rtmpSettings = uiState.rtmpSettings,
             showSafeGrid = uiState.showSafeGrid,
+            onUpdateAudioMix = viewModel::updateAudioMix,
+            onPickBgm = onPickBgmAudio,
+            onToggleBgmPlayPause = viewModel::toggleBgmPlayPause,
+            onClearBgm = viewModel::clearBgm,
             onSelectFormat = viewModel::setOutputFormat,
             onUpdateSettings = viewModel::updateRtmpSettings,
             onToggleSafeGrid = viewModel::toggleSafeGrid,
@@ -741,10 +879,20 @@ private fun ActivePanelContent(
             broadcastState = broadcastState,
             probeResult = uiState.probeResult,
             logs = uiState.logs,
+            networkHealth = networkHealth,
+            recordingState = recordingState,
+            recordings = recordings,
+            scheduledState = uiState.scheduledState,
             onUpdateSettings = viewModel::updateRtmpSettings,
             onApplyFacebookPreset = viewModel::applyFacebookRtmpsPreset,
             onTestConnection = viewModel::testRtmpConnection,
             onClearLogs = viewModel::clearLogs,
+            onToggleRecording = viewModel::toggleRecording,
+            onPlayRecording = onPlayRecording,
+            onShareRecording = onShareRecording,
+            onDeleteRecording = viewModel::deleteRecording,
+            onScheduleStream = viewModel::scheduleStream,
+            onCancelSchedule = viewModel::cancelSchedule,
             modifier = modifier,
         )
     }
@@ -828,9 +976,10 @@ private fun StudioNavRail(
 }
 
 private fun tabIcon(tab: StudioTab, selected: Boolean): ImageVector = when (tab) {
+    StudioTab.SCENES -> if (selected) Icons.Rounded.Dashboard else Icons.Outlined.Dashboard
     StudioTab.SOURCES -> if (selected) Icons.Rounded.Videocam else Icons.Outlined.Videocam
-    StudioTab.LAYERS -> if (selected) Icons.Rounded.Layers else Icons.Outlined.Layers
-    StudioTab.CANVAS -> if (selected) Icons.Rounded.AspectRatio else Icons.Outlined.AspectRatio
+    StudioTab.GRAPHICS -> if (selected) Icons.Rounded.AutoAwesomeMosaic else Icons.Outlined.AutoAwesomeMosaic
+    StudioTab.AUDIO -> if (selected) Icons.Rounded.GraphicEq else Icons.Outlined.GraphicEq
     StudioTab.STREAM -> if (selected) Icons.Rounded.Cast else Icons.Outlined.Cast
 }
 

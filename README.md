@@ -75,7 +75,19 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 
 ## Changelog
 
-### v1.1 (Current)
+### v2.0 (Current)
+- **5-Tab Professional Broadcast Console**: Reorganized navigation into **`Scenes`**, **`Sources`**, **`Graphics`**, **`Audio`**, and **`Stream`** with responsive Compact (phone `NavigationBar`) and Expanded (tablet `NavigationRail` + split deck) layouts.
+- **Multi-Scene Switcher & Dashboard**: Starter scenes (`Main Live`, `Screen + PiP`, `Intermission`) with instant 1-tap live switching, create/save/rename/duplicate/delete, and live Studio Overview pills (`NETWORK`, `SCENE`, `REC`).
+- **Picture-in-Picture & Split Layouts**: Corner CameraX PiP overlays (`BR`, `BL`, `TR`, `TL`) and `Side-by-Side` split layout with adjustable PiP scale, rendered live in both preview and H.264 output.
+- **Broadcast Graphics & Animations**: Added scrolling **`Ticker`** news-style marquee bar with accent badge, plus deterministic **`Pulse`**, **`Float`**, **`Breathe`**, and **`Scroll`** animations with adjustable speed (`0.5×–2.5×`).
+- **Video Thumbnails**: Real cached JPEG thumbnails extracted via `MediaMetadataRetriever` and rendered in the playlist with Coil.
+- **Master Audio Mixer & Background Music Deck**: Independent gain sliders for **Microphone**, **Video/HLS**, and **Background Music** (loaded via zero-permission `OpenDocument` SAF picker) mixed in real-time PCM-16 (`StudioGraphicsMath.mixPcm16`) into the AAC-LC encoder.
+- **Local MP4 Recording (`MediaMuxer`)**: Shares the existing H.264/AAC hardware encoders (zero duplicate encoder) to record **either standalone** (no RTMP required) **or simultaneously while streaming live**. Saved clips support **Play** and **Share** via `FileProvider` and in-app delete.
+- **Real Network Monitor**: Live `ConnectivityManager.NetworkCallback` telemetry reporting transport (`Wi-Fi`, `Cellular`, `Ethernet`, `Offline`), metered warning, quality badge, and link bandwidth estimate.
+- **Explicit Scheduled Stream / Record**: Countdown scheduler (`1m`–`60m`) for **Go Live**, **Start Recording**, or **Notify Only**, with high-priority notification alert.
+- **Added `StudioProFeaturesTest.kt`**: Covers animation math, PiP bounds, PCM-16 mixing/clipping/mute, network quality thresholds, and v2.0 model defaults.
+
+### v1.1
 - Added **Local Video (MP4) source & playlist manager** using zero-permission `PickMultipleVisualMedia` (`VideoOnly`) and **Media3 ExoPlayer** decoding with real portrait/landscape metadata extraction (`MediaMetadataRetriever`).
 - Added **Stop-at-End**, **Loop**, and **Next Track** playback modes (Stop-at-End triggers a graceful `FCUnpublish` + `deleteStream` broadcast finish).
 - Added **M3U8 / HLS stream source** (`media3-exoplayer-hls`) with `HlsUrlValidator` and real PCM audio tapping into the AAC-LC encoder (`PcmAudioTapProcessor`).
@@ -87,20 +99,21 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 ### v1.0
 - Fixed Facebook RTMPS publishing root causes: `ImageReader` `rewind()`/padded `rowStride`, `COLOR_FormatYUV420Flexible`, Annex-B→AVCC filtering, cumulative RTMP `Acknowledgement (3)`, `SocketTimeoutException`-safe keep-alive, `PingRequest`→`PingResponse`, `FCUnpublish`, strict `Connecting`→`Publishing`→`Live` gating, AES-256-GCM key encryption, and loopback test suite.
 
-## Honest Limitations (Facebook Embed vs. RTMP)
+## Honest Limitations (Facebook Embed, RTMP & Scheduling)
 
 - A Facebook `<iframe>` embed or `facebook.com` video URL **cannot** be read as a raw video stream because of Facebook's `X-Frame-Options`, CSP, login walls, and DRM protections.
 - The **Facebook Embed** source loads strictly inside a sandboxed **preview-only** WebView (`https://www.facebook.com/plugins/video.php`). It is **not** captured directly by the RTMP encoder.
-- Use Android **Screen / App Capture** (`MediaProjection`) to capture another app window, or **Camera** / **Local Image** for native compositing.
+- **Scheduled Streams on Android 14+**: Android prohibits silently starting `MediaProjection` screen capture or camera capture from the background without explicit foreground user interaction. Keep **Live Studio Pro** open when using auto-start countdowns, or pick **Notify Only** to receive a launch reminder notification.
+- Use Android **Screen / App Capture** (`MediaProjection`) to capture another app window, or **Camera** / **Local Image** / **MP4** / **HLS** for native compositing.
 
 ## Permissions
 
-- `INTERNET` / `ACCESS_NETWORK_STATE`: Direct RTMP/RTMPS broadcast and handshake testing.
-- `CAMERA` (runtime): Required only when using Rear/Front Camera sources.
+- `INTERNET` / `ACCESS_NETWORK_STATE`: Direct RTMP/RTMPS broadcast, handshake testing, and live Network Monitor.
+- `CAMERA` (runtime): Required only when using Rear/Front Camera or PiP Camera overlay.
 - `RECORD_AUDIO` (runtime): Required for AAC-LC microphone audio capture.
-- `POST_NOTIFICATIONS` (runtime, Android 13+): Persistent foreground broadcast notification with Stop control.
-- `FOREGROUND_SERVICE_*`: Keeps capture/streaming active when switching apps.
-- No broad storage permissions are requested — media selection uses the zero-permission Android Photo Picker.
+- `POST_NOTIFICATIONS` (runtime, Android 13+): Persistent foreground broadcast notification and scheduled stream alerts.
+- `FOREGROUND_SERVICE_*`: Keeps capture/streaming/recording active when switching apps.
+- No broad storage permissions are requested — media/audio selection uses Android's zero-permission Photo Picker and SAF `OpenDocument`.
 
 ## Build & GitHub Actions Release Setup
 

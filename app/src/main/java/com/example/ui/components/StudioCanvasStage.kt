@@ -46,10 +46,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -78,8 +81,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
+import com.example.model.PipLayout
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
 import com.example.model.VideoSourceType
@@ -91,6 +96,7 @@ import com.example.ui.theme.SignalCyan
 import com.example.ui.theme.StudioTextPrimary
 import com.example.ui.theme.StudioTextSecondary
 import com.example.util.FacebookEmbedParser
+import com.example.util.StudioGraphicsMath
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -117,6 +123,8 @@ fun StudioCanvasStage(
     onCameraFrame: (Bitmap) -> Unit,
     onRequestCameraPermission: () -> Unit,
     onAttachVideoTextureView: (TextureView?) -> Unit = {},
+    pipLayout: PipLayout = PipLayout.NONE,
+    pipScale: Float = 0.28f,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -259,17 +267,64 @@ fun StudioCanvasStage(
                 }
             }
 
+            // 1c. Live CameraX Picture-in-Picture / Side-by-Side Split preview
+            val isMainCamera = activeSource == VideoSourceType.CAMERA_BACK || activeSource == VideoSourceType.CAMERA_FRONT
+            val pipRectNorm = remember(pipLayout, pipScale) { StudioGraphicsMath.computePipRect(pipLayout, pipScale) }
+            if (pipRectNorm != null && !isMainCamera) {
+                val pLeftDp = with(density) { (pipRectNorm.left * stageW).toDp() }
+                val pTopDp = with(density) { (pipRectNorm.top * stageH).toDp() }
+                val pWidthDp = with(density) { ((pipRectNorm.right - pipRectNorm.left) * stageW).toDp() }
+                val pHeightDp = with(density) { ((pipRectNorm.bottom - pipRectNorm.top) * stageH).toDp() }
+                Box(
+                    modifier = Modifier
+                        .offset(x = pLeftDp, y = pTopDp)
+                        .size(width = pWidthDp, height = pHeightDp)
+                        .clip(RoundedCornerShape(if (pipLayout == PipLayout.SIDE_BY_SIDE) 0.dp else 8.dp))
+                        .border(
+                            width = 1.5.dp,
+                            color = SignalCyan,
+                            shape = RoundedCornerShape(if (pipLayout == PipLayout.SIDE_BY_SIDE) 0.dp else 8.dp),
+                        )
+                        .background(ConsoleSurface)
+                        .testTag("pip_camera_preview"),
+                ) {
+                    if (hasCameraPermission) {
+                        CameraXLivePreview(
+                            useFrontCamera = true,
+                            onFrame = onCameraFrame,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(Icons.Rounded.Videocam, contentDescription = "Camera PiP requires permission", tint = SignalCyan, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                }
+            }
+
             // 2. Broadcast safe-area & rule-of-thirds overlay
             if (showSafeGrid) {
                 SafeAreaGridOverlay(modifier = Modifier.fillMaxSize())
             }
 
-            // 3. Draggable / zoomable / rotatable overlay layers
+            // 2b. Shared animation clock (only ticks if at least one visible layer is animated)
+            val hasAnimatedLayer = layers.any { it.visible && (it.animation != LayerAnimation.NONE || it.type == LayerType.TICKER) }
+            var animTimeMs by remember { mutableLongStateOf(0L) }
+            LaunchedEffect(hasAnimatedLayer) {
+                if (!hasAnimatedLayer) return@LaunchedEffect
+                while (true) {
+                    animTimeMs = System.currentTimeMillis()
+                    delay(33L)
+                }
+            }
+
+            // 3. Draggable / zoomable / rotatable / animated overlay layers
             layers.filter { it.visible }.forEach { layer ->
                 InteractiveLayerNode(
                     layer = layer,
                     stageWidthPx = stageW,
                     stageHeightPx = stageH,
+                    animTimeMs = animTimeMs,
                     isSelected = layer.id == selectedLayerId,
                     onSelect = { onSelectLayer(layer.id) },
                     onTransform = { dx, dy, zoom, rot ->
@@ -440,13 +495,17 @@ private fun InteractiveLayerNode(
     layer: StudioLayer,
     stageWidthPx: Float,
     stageHeightPx: Float,
+    animTimeMs: Long,
     isSelected: Boolean,
     onSelect: () -> Unit,
     onTransform: (dx: Float, dy: Float, zoom: Float, rotDeg: Float) -> Unit,
 ) {
+    val animState = remember(layer.animation, layer.animationSpeed, animTimeMs, stageHeightPx) {
+        StudioGraphicsMath.computeAnimationState(layer.animation, layer.animationSpeed, animTimeMs, stageHeightPx)
+    }
+
     Box(
-        modifier = Modifier
-            .fillMaxSize(),
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
     ) {
         val selectionBorder = if (isSelected) {
@@ -463,15 +522,15 @@ private fun InteractiveLayerNode(
             modifier = Modifier
                 .offset {
                     IntOffset(
-                        x = (layer.offsetX * stageWidthPx).roundToInt(),
-                        y = (layer.offsetY * stageHeightPx).roundToInt(),
+                        x = if (layer.type == LayerType.TICKER) 0 else (layer.offsetX * stageWidthPx).roundToInt(),
+                        y = ((layer.offsetY * stageHeightPx) + animState.offsetYDeltaPx).roundToInt(),
                     )
                 }
                 .graphicsLayer {
-                    scaleX = layer.scale.coerceIn(0.25f, 3.2f)
-                    scaleY = layer.scale.coerceIn(0.25f, 3.2f)
+                    scaleX = (layer.scale * animState.scaleMultiplier).coerceIn(0.25f, 3.4f)
+                    scaleY = (layer.scale * animState.scaleMultiplier).coerceIn(0.25f, 3.4f)
                     rotationZ = layer.rotationDeg
-                    alpha = layer.opacity.coerceIn(0f, 1f)
+                    alpha = (layer.opacity * animState.alphaMultiplier).coerceIn(0f, 1f)
                 }
                 .then(selectionBorder)
                 .pointerInput(layer.id, layer.locked) {
@@ -548,6 +607,55 @@ private fun InteractiveLayerNode(
                                     maxLines = 1,
                                 )
                             }
+                        }
+                    }
+                }
+
+                LayerType.TICKER -> {
+                    val density = LocalDensity.current
+                    val stageWDp = with(density) { stageWidthPx.toDp() }
+                    val msg = layer.text.ifBlank { "Live Studio Pro • Direct RTMP Streaming" }
+                    val badge = layer.subtitle.ifBlank { "LIVE" }
+                    val scrollOffsetPx = if (layer.animation == LayerAnimation.SCROLL) {
+                        ((1f - animState.scrollProgress * 2f) * stageWidthPx * 0.65f).roundToInt()
+                    } else {
+                        0
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .width(stageWDp)
+                            .background(Color(layer.bgColorArgb))
+                            .clipToBounds(),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .background(Color(layer.accentColorArgb))
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = badge,
+                                color = ObsidianBg,
+                                fontSize = (layer.fontSizeSp * 0.62f).coerceIn(8f, 13f).sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clipToBounds()
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = msg,
+                                color = Color(layer.textColorArgb),
+                                fontSize = (layer.fontSizeSp * 0.68f).coerceIn(9f, 16f).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.offset { IntOffset(scrollOffsetPx, 0) },
+                            )
                         }
                     }
                 }

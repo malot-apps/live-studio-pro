@@ -6,12 +6,18 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AudioMixSettings
+import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
+import com.example.model.PipLayout
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
 import com.example.model.RtmpSettings
+import com.example.model.SourceTransform
 import com.example.model.StudioLayer
+import com.example.model.StudioScene
+import com.example.model.VideoSourceType
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
@@ -27,6 +33,9 @@ data class PersistedStudioConfig(
     val hlsUrl: String = "",
     val playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
     val playlist: List<PlaylistVideoItem> = emptyList(),
+    val scenes: List<StudioScene> = emptyList(),
+    val activeSceneId: String = "",
+    val audioMix: AudioMixSettings = AudioMixSettings(),
 )
 
 class StudioPreferencesRepository(private val context: Context) {
@@ -47,6 +56,9 @@ class StudioPreferencesRepository(private val context: Context) {
         val HLS_URL = stringPreferencesKey("hls_url")
         val PLAYBACK_END_MODE = stringPreferencesKey("playback_end_mode")
         val PLAYLIST_JSON = stringPreferencesKey("playlist_json")
+        val SCENES_JSON = stringPreferencesKey("scenes_json")
+        val ACTIVE_SCENE_ID = stringPreferencesKey("active_scene_id")
+        val AUDIO_MIX_JSON = stringPreferencesKey("audio_mix_json")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
@@ -78,6 +90,11 @@ class StudioPreferencesRepository(private val context: Context) {
         val endMode = PlaybackEndMode.fromId(prefs[Keys.PLAYBACK_END_MODE])
         val playlistJson = prefs[Keys.PLAYLIST_JSON]
         val playlist = if (playlistJson.isNullOrBlank()) emptyList() else decodePlaylist(playlistJson)
+        val scenesJson = prefs[Keys.SCENES_JSON]
+        val scenes = if (scenesJson.isNullOrBlank()) defaultScenes(layers) else decodeScenes(scenesJson, layers)
+        val activeSceneId = prefs[Keys.ACTIVE_SCENE_ID]?.takeIf { id -> scenes.any { it.id == id } }
+            ?: scenes.firstOrNull()?.id.orEmpty()
+        val audioMix = prefs[Keys.AUDIO_MIX_JSON]?.let { decodeAudioMix(it) } ?: AudioMixSettings()
         PersistedStudioConfig(
             rtmpSettings = rtmp,
             outputFormat = format,
@@ -86,6 +103,9 @@ class StudioPreferencesRepository(private val context: Context) {
             hlsUrl = hlsUrl,
             playbackEndMode = endMode,
             playlist = playlist,
+            scenes = scenes,
+            activeSceneId = activeSceneId,
+            audioMix = audioMix,
         )
     }
 
@@ -144,6 +164,93 @@ class StudioPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveScenes(scenes: List<StudioScene>, activeSceneId: String) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SCENES_JSON] = encodeScenes(scenes)
+            prefs[Keys.ACTIVE_SCENE_ID] = activeSceneId
+        }
+    }
+
+    suspend fun saveAudioMix(mix: AudioMixSettings) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_MIX_JSON] = encodeAudioMix(mix)
+        }
+    }
+
+    private fun encodeAudioMix(mix: AudioMixSettings): String = JSONObject().apply {
+        put("micVolume", mix.micVolume.toDouble())
+        put("mediaVolume", mix.mediaVolume.toDouble())
+        put("bgmVolume", mix.bgmVolume.toDouble())
+        put("masterMuted", mix.masterMuted)
+        if (mix.bgmUriString != null) put("bgmUriString", mix.bgmUriString)
+        put("bgmTitle", mix.bgmTitle)
+        put("bgmLoop", mix.bgmLoop)
+    }.toString()
+
+    private fun decodeAudioMix(json: String): AudioMixSettings = runCatching {
+        val obj = JSONObject(json)
+        AudioMixSettings(
+            micVolume = obj.optDouble("micVolume", 1.0).toFloat().coerceIn(0f, 1.5f),
+            mediaVolume = obj.optDouble("mediaVolume", 1.0).toFloat().coerceIn(0f, 1.5f),
+            bgmVolume = obj.optDouble("bgmVolume", 0.35).toFloat().coerceIn(0f, 1.5f),
+            masterMuted = obj.optBoolean("masterMuted", false),
+            bgmUriString = obj.optString("bgmUriString").takeIf { it.isNotBlank() },
+            bgmTitle = obj.optString("bgmTitle"),
+            bgmLoop = obj.optBoolean("bgmLoop", true),
+            bgmPlaying = false,
+        )
+    }.getOrDefault(AudioMixSettings())
+
+    private fun encodeScenes(scenes: List<StudioScene>): String {
+        val arr = JSONArray()
+        for (s in scenes) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", s.id)
+                    put("name", s.name)
+                    put("sourceType", s.sourceType.id)
+                    put("pipLayout", s.pipLayout.id)
+                    put("pipScale", s.pipScale.toDouble())
+                    put("outputFormat", s.outputFormat.id)
+                    put("zoom", s.sourceTransform.zoom.toDouble())
+                    put("panX", s.sourceTransform.panX.toDouble())
+                    put("panY", s.sourceTransform.panY.toDouble())
+                    put("rotationDeg", s.sourceTransform.rotationDeg.toDouble())
+                    put("flipHorizontal", s.sourceTransform.flipHorizontal)
+                    put("layers", encodeLayers(s.layers))
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeScenes(json: String, fallbackLayers: List<StudioLayer>): List<StudioScene> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    StudioScene(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = o.optString("name", "Scene ${i + 1}"),
+                        sourceType = VideoSourceType.fromId(o.optString("sourceType")),
+                        pipLayout = PipLayout.fromId(o.optString("pipLayout")),
+                        pipScale = o.optDouble("pipScale", 0.28).toFloat().coerceIn(0.18f, 0.45f),
+                        outputFormat = OutputFormat.fromId(o.optString("outputFormat")),
+                        sourceTransform = SourceTransform(
+                            zoom = o.optDouble("zoom", 1.0).toFloat(),
+                            panX = o.optDouble("panX", 0.0).toFloat(),
+                            panY = o.optDouble("panY", 0.0).toFloat(),
+                            rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat(),
+                            flipHorizontal = o.optBoolean("flipHorizontal", false),
+                        ),
+                        layers = o.optString("layers").takeIf { it.isNotBlank() }?.let { decodeLayers(it) } ?: fallbackLayers,
+                    ),
+                )
+            }
+        }
+    }.getOrDefault(defaultScenes(fallbackLayers)).ifEmpty { defaultScenes(fallbackLayers) }
+
     private fun encodePlaylist(items: List<PlaylistVideoItem>): String {
         val array = JSONArray()
         for (item in items) {
@@ -156,6 +263,7 @@ class StudioPreferencesRepository(private val context: Context) {
                     put("width", item.width)
                     put("height", item.height)
                     put("rotationDeg", item.rotationDeg)
+                    if (item.thumbnailPath != null) put("thumbnailPath", item.thumbnailPath)
                 },
             )
         }
@@ -178,6 +286,7 @@ class StudioPreferencesRepository(private val context: Context) {
                             width = obj.optInt("width", 0),
                             height = obj.optInt("height", 0),
                             rotationDeg = obj.optInt("rotationDeg", 0),
+                            thumbnailPath = obj.optString("thumbnailPath").takeIf { it.isNotBlank() },
                         ),
                     )
                 }
@@ -212,6 +321,8 @@ class StudioPreferencesRepository(private val context: Context) {
                     put("cropTop", layer.cropTop.toDouble())
                     put("cropRight", layer.cropRight.toDouble())
                     put("cropBottom", layer.cropBottom.toDouble())
+                    put("animation", layer.animation.id)
+                    put("animationSpeed", layer.animationSpeed.toDouble())
                 },
             )
         }
@@ -247,6 +358,8 @@ class StudioPreferencesRepository(private val context: Context) {
                         cropTop = obj.optDouble("cropTop", 0.0).toFloat(),
                         cropRight = obj.optDouble("cropRight", 0.0).toFloat(),
                         cropBottom = obj.optDouble("cropBottom", 0.0).toFloat(),
+                        animation = LayerAnimation.fromId(obj.optString("animation")),
+                        animationSpeed = obj.optDouble("animationSpeed", 1.0).toFloat().coerceIn(0.4f, 3f),
                     ),
                 )
             }
@@ -254,6 +367,52 @@ class StudioPreferencesRepository(private val context: Context) {
     }.getOrDefault(defaultLayers())
 
     companion object {
+        fun defaultScenes(baseLayers: List<StudioLayer> = defaultLayers()): List<StudioScene> = listOf(
+            StudioScene(
+                id = "scene_main",
+                name = "Main Live",
+                sourceType = VideoSourceType.CAMERA_BACK,
+                pipLayout = PipLayout.NONE,
+                layers = baseLayers,
+            ),
+            StudioScene(
+                id = "scene_pip",
+                name = "Screen + PiP",
+                sourceType = VideoSourceType.SCREEN_CAPTURE,
+                pipLayout = PipLayout.CAM_BOTTOM_RIGHT,
+                pipScale = 0.28f,
+                layers = baseLayers,
+            ),
+            StudioScene(
+                id = "scene_brb",
+                name = "Intermission",
+                sourceType = VideoSourceType.NONE,
+                pipLayout = PipLayout.NONE,
+                layers = listOf(
+                    StudioLayer(
+                        id = "brb_banner",
+                        name = "Break Banner",
+                        type = LayerType.TEXT,
+                        text = "STARTING SOON • STAY TUNED",
+                        fontSizeSp = 22f,
+                        bgColorArgb = 0xE60A3040L,
+                        textColorArgb = 0xFF00D4FFL,
+                        animation = LayerAnimation.FADE_CYCLE,
+                        offsetY = -0.05f,
+                    ),
+                    StudioLayer(
+                        id = "brb_ticker",
+                        name = "Info Ticker",
+                        type = LayerType.TICKER,
+                        text = "Live Studio Pro  •  Direct Mobile RTMP Broadcast  •  We will be live shortly!",
+                        subtitle = "UP NEXT",
+                        fontSizeSp = 12f,
+                        offsetY = 0.43f,
+                        animation = LayerAnimation.SCROLL,
+                    ),
+                ),
+            ),
+        )
         fun defaultLayers(): List<StudioLayer> = listOf(
             StudioLayer(
                 id = "default_watermark",

@@ -11,9 +11,12 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
+import com.example.model.LayerAnimation
 import com.example.model.LayerType
+import com.example.model.PipLayout
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
+import com.example.util.StudioGraphicsMath
 import kotlin.math.max
 import kotlin.math.min
 
@@ -32,6 +35,21 @@ class FrameCompositor(private val context: Context) {
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        color = Color.argb(230, 0, 212, 255)
+    }
+    private val standbyStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(38, 0, 212, 255)
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+    }
+    private val standbyLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 154, 168, 188)
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+    }
 
     fun composite(
         width: Int,
@@ -39,6 +57,10 @@ class FrameCompositor(private val context: Context) {
         sourceBitmap: Bitmap?,
         sourceTransform: SourceTransform,
         layers: List<StudioLayer>,
+        secondaryBitmap: Bitmap? = null,
+        pipLayout: PipLayout = PipLayout.NONE,
+        pipScale: Float = 0.28f,
+        frameTimeMs: Long = System.currentTimeMillis(),
     ): Bitmap {
         val target = outBitmap?.takeIf { it.width == width && it.height == height }
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
@@ -50,42 +72,86 @@ class FrameCompositor(private val context: Context) {
         canvas.drawColor(Color.rgb(10, 13, 18)) // Obsidian stage matte
 
         // 1. Base video source with crop, zoom, pan, rotation & flip
-        if (sourceBitmap != null && !sourceBitmap.isRecycled) {
-            drawSource(canvas, width, height, sourceBitmap, sourceTransform)
+        if (pipLayout == PipLayout.SIDE_BY_SIDE && secondaryBitmap != null && !secondaryBitmap.isRecycled) {
+            // Left half: primary source
+            canvas.save()
+            canvas.clipRect(0f, 0f, width / 2f, height.toFloat())
+            if (sourceBitmap != null && !sourceBitmap.isRecycled) {
+                drawSource(canvas, width, height, sourceBitmap, sourceTransform)
+            } else {
+                drawStandbyPattern(canvas, width / 2, height)
+            }
+            canvas.restore()
+            // Right half: secondary source (camera PiP)
+            canvas.save()
+            canvas.clipRect(width / 2f, 0f, width.toFloat(), height.toFloat())
+            drawBitmapCoverInRect(canvas, secondaryBitmap, RectF(width / 2f, 0f, width.toFloat(), height.toFloat()))
+            canvas.restore()
+            canvas.drawLine(width / 2f, 0f, width / 2f, height.toFloat(), borderPaint)
         } else {
-            drawStandbyPattern(canvas, width, height)
+            if (sourceBitmap != null && !sourceBitmap.isRecycled) {
+                drawSource(canvas, width, height, sourceBitmap, sourceTransform)
+            } else {
+                drawStandbyPattern(canvas, width, height)
+            }
+            // Picture-in-Picture overlay window (e.g., Camera over Screen / MP4 / HLS)
+            val pipNorm = StudioGraphicsMath.computePipRect(pipLayout, pipScale)
+            if (pipNorm != null && secondaryBitmap != null && !secondaryBitmap.isRecycled) {
+                val dst = RectF(
+                    pipNorm.left * width,
+                    pipNorm.top * height,
+                    pipNorm.right * width,
+                    pipNorm.bottom * height,
+                )
+                val radius = height * 0.02f
+                val clipPath = android.graphics.Path().apply {
+                    addRoundRect(dst, radius, radius, android.graphics.Path.Direction.CW)
+                }
+                canvas.save()
+                canvas.clipPath(clipPath)
+                drawBitmapCoverInRect(canvas, secondaryBitmap, dst)
+                canvas.restore()
+                canvas.drawRoundRect(dst, radius, radius, borderPaint)
+            }
         }
 
-        // 2. Visible overlay layers in Z-order
+        // 2. Visible overlay layers in Z-order with deterministic animations
         for (layer in layers) {
             if (!layer.visible) continue
-            drawLayer(canvas, width, height, layer)
+            drawLayer(canvas, width, height, layer, frameTimeMs)
         }
 
         return target
     }
 
+    private fun drawBitmapCoverInRect(canvas: Canvas, src: Bitmap, dst: RectF) {
+        val sw = src.width.toFloat()
+        val sh = src.height.toFloat()
+        if (sw <= 0f || sh <= 0f) return
+        val scale = max(dst.width() / sw, dst.height() / sh)
+        val drawW = sw * scale
+        val drawH = sh * scale
+        val drawRect = RectF(
+            dst.centerX() - drawW / 2f,
+            dst.centerY() - drawH / 2f,
+            dst.centerX() + drawW / 2f,
+            dst.centerY() + drawH / 2f,
+        )
+        bitmapPaint.alpha = 255
+        canvas.drawBitmap(src, null, drawRect, bitmapPaint)
+    }
+
     private fun drawStandbyPattern(canvas: Canvas, width: Int, height: Int) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(38, 0, 212, 255)
-            strokeWidth = 2f
-            style = Paint.Style.STROKE
-        }
         val cx = width / 2f
         val cy = height / 2f
         val r = min(width, height) * 0.28f
-        canvas.drawCircle(cx, cy, r, paint)
-        canvas.drawCircle(cx, cy, r * 0.65f, paint)
-        canvas.drawLine(cx - r * 1.2f, cy, cx + r * 1.2f, cy, paint)
-        canvas.drawLine(cx, cy - r * 1.2f, cx, cy + r * 1.2f, paint)
+        canvas.drawCircle(cx, cy, r, standbyStrokePaint)
+        canvas.drawCircle(cx, cy, r * 0.65f, standbyStrokePaint)
+        canvas.drawLine(cx - r * 1.2f, cy, cx + r * 1.2f, cy, standbyStrokePaint)
+        canvas.drawLine(cx, cy - r * 1.2f, cx, cy + r * 1.2f, standbyStrokePaint)
 
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(180, 154, 168, 188)
-            textSize = height * 0.032f
-            textAlign = Paint.Align.CENTER
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        }
-        canvas.drawText("LIVE STUDIO PRO  •  NO ACTIVE VIDEO SOURCE", cx, cy + r * 1.45f, labelPaint)
+        standbyLabelPaint.textSize = height * 0.032f
+        canvas.drawText("LIVE STUDIO PRO  •  NO ACTIVE VIDEO SOURCE", cx, cy + r * 1.45f, standbyLabelPaint)
     }
 
     private fun drawSource(
@@ -133,12 +199,63 @@ class FrameCompositor(private val context: Context) {
         canvas.restore()
     }
 
-    private fun drawLayer(canvas: Canvas, outW: Int, outH: Int, layer: StudioLayer) {
+    private fun drawLayer(canvas: Canvas, outW: Int, outH: Int, layer: StudioLayer, frameTimeMs: Long) {
+        val anim = StudioGraphicsMath.computeAnimationState(
+            animation = if (layer.type == LayerType.TICKER) LayerAnimation.SCROLL else layer.animation,
+            speed = layer.animationSpeed,
+            timeMs = frameTimeMs,
+            stageHeightPx = outH.toFloat(),
+        )
         val cx = outW * (0.5f + layer.offsetX)
-        val cy = outH * (0.5f + layer.offsetY)
-        val alphaInt = (layer.opacity.coerceIn(0f, 1f) * 255).toInt()
-        val scaleFactor = layer.scale.coerceIn(0.2f, 3.5f)
+        val cy = outH * (0.5f + layer.offsetY) + anim.offsetYDeltaPx
+        val alphaInt = (layer.opacity.coerceIn(0f, 1f) * anim.alphaMultiplier * 255).toInt().coerceIn(0, 255)
+        val scaleFactor = (layer.scale * anim.scaleMultiplier).coerceIn(0.2f, 3.8f)
         val densityScale = outH / 400f
+
+        if (layer.type == LayerType.TICKER) {
+            val barH = (layer.fontSizeSp * 1.9f * densityScale).coerceIn(outH * 0.055f, outH * 0.14f)
+            val top = (cy - barH / 2f).coerceIn(0f, outH - barH)
+            val bot = top + barH
+            bgPaint.color = applyAlpha(layer.bgColorArgb.toInt(), alphaInt)
+            canvas.drawRect(0f, top, outW.toFloat(), bot, bgPaint)
+
+            val badgeText = layer.subtitle.ifBlank { "LIVE" }.uppercase()
+            val badgeFontSize = barH * 0.42f
+            textPaint.apply {
+                textSize = badgeFontSize
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val badgeW = max(textPaint.measureText(badgeText) + barH * 0.7f, barH * 1.8f)
+            val scrollText = layer.text.ifBlank { "LIVE STUDIO PRO  •  Welcome to our live broadcast" }
+            val tickerSize = barH * 0.46f
+            textPaint.apply {
+                textSize = tickerSize
+                color = applyAlpha(layer.textColorArgb.toInt(), alphaInt)
+                textAlign = Paint.Align.LEFT
+            }
+            val msgW = textPaint.measureText(scrollText) + outW * 0.35f
+            val scrollAreaW = (outW - badgeW).coerceAtLeast(100f)
+            val xOffset = outW - anim.scrollProgress * (scrollAreaW + msgW)
+            canvas.save()
+            canvas.clipRect(badgeW, top, outW.toFloat(), bot)
+            val fm = textPaint.fontMetrics
+            val baseline = top + (barH - (fm.ascent + fm.descent)) / 2f
+            canvas.drawText(scrollText, xOffset, baseline, textPaint)
+            canvas.drawText(scrollText, xOffset + msgW, baseline, textPaint)
+            canvas.restore()
+
+            bgPaint.color = applyAlpha(layer.accentColorArgb.toInt(), alphaInt)
+            canvas.drawRect(0f, top, badgeW, bot, bgPaint)
+            textPaint.apply {
+                color = applyAlpha(Color.rgb(10, 13, 18), alphaInt)
+                textSize = badgeFontSize
+                textAlign = Paint.Align.CENTER
+            }
+            val bfm = textPaint.fontMetrics
+            canvas.drawText(badgeText, badgeW / 2f, top + (barH - (bfm.ascent + bfm.descent)) / 2f, textPaint)
+            return
+        }
 
         canvas.save()
         canvas.translate(cx, cy)
@@ -146,6 +263,7 @@ class FrameCompositor(private val context: Context) {
         canvas.scale(scaleFactor, scaleFactor)
 
         when (layer.type) {
+            LayerType.TICKER -> Unit
             LayerType.TEXT, LayerType.WATERMARK -> {
                 val text = layer.text.ifBlank { if (layer.type == LayerType.WATERMARK) "LIVE STUDIO" else "Text" }
                 textPaint.apply {

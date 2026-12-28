@@ -56,6 +56,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.Animation
+import androidx.compose.material.icons.rounded.ViewCarousel
+import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.OutputFormat
 import com.example.model.RtmpSettings
@@ -106,6 +109,7 @@ fun LayersPanel(
                 val addButtons = listOf(
                     Triple(LayerType.TEXT, Icons.Rounded.TextFields, "Text"),
                     Triple(LayerType.LOWER_THIRD, Icons.Rounded.Subtitles, "Lower 3rd"),
+                    Triple(LayerType.TICKER, Icons.Rounded.ViewCarousel, "Ticker"),
                     Triple(LayerType.WATERMARK, Icons.Rounded.BrandingWatermark, "Watermark"),
                     Triple(LayerType.LOGO, Icons.Rounded.Badge, "Logo"),
                     Triple(LayerType.IMAGE, Icons.Rounded.Image, "Image"),
@@ -228,7 +232,8 @@ private fun LayerRowCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${layer.type.label} • ${(layer.scale * 100).roundToInt()}% • ${layer.rotationDeg.roundToInt()}°",
+                        text = "${layer.type.label} • ${(layer.scale * 100).roundToInt()}% • ${layer.rotationDeg.roundToInt()}°" +
+                            if (layer.animation != LayerAnimation.NONE) " • ${layer.animation.label}" else "",
                         style = MaterialTheme.typography.labelSmall,
                         color = StudioTextSecondary,
                     )
@@ -296,11 +301,21 @@ private fun LayerInspectorCard(
                 color = SignalCyan,
             )
 
-            if (layer.type == LayerType.TEXT || layer.type == LayerType.WATERMARK || layer.type == LayerType.LOWER_THIRD) {
+            if (layer.type == LayerType.TEXT || layer.type == LayerType.WATERMARK ||
+                layer.type == LayerType.LOWER_THIRD || layer.type == LayerType.TICKER
+            ) {
                 OutlinedTextField(
                     value = layer.text,
                     onValueChange = { onUpdate(layer.copy(text = it)) },
-                    label = { Text(if (layer.type == LayerType.LOWER_THIRD) "Headline" else "Overlay Text") },
+                    label = {
+                        Text(
+                            when (layer.type) {
+                                LayerType.LOWER_THIRD -> "Headline"
+                                LayerType.TICKER -> "Ticker Message"
+                                else -> "Overlay Text"
+                            },
+                        )
+                    },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = SignalCyan,
@@ -310,11 +325,11 @@ private fun LayerInspectorCard(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (layer.type == LayerType.LOWER_THIRD) {
+                if (layer.type == LayerType.LOWER_THIRD || layer.type == LayerType.TICKER) {
                     OutlinedTextField(
                         value = layer.subtitle,
                         onValueChange = { onUpdate(layer.copy(subtitle = it)) },
-                        label = { Text("Subtitle") },
+                        label = { Text(if (layer.type == LayerType.TICKER) "Badge Label (e.g. LIVE)" else "Subtitle") },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = SignalCyan,
@@ -419,6 +434,57 @@ private fun LayerInspectorCard(
                 valueRange = -180f..180f,
                 onValueChange = { onUpdate(layer.copy(rotationDeg = it)) },
             )
+            // Layer Animation selector
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(Icons.Rounded.Animation, contentDescription = null, tint = SignalCyan, modifier = Modifier.size(16.dp))
+                Text("Animation", style = MaterialTheme.typography.bodySmall, color = StudioTextSecondary)
+            }
+            val animOptions = if (layer.type == LayerType.TICKER) {
+                listOf(LayerAnimation.SCROLL, LayerAnimation.NONE, LayerAnimation.FADE_CYCLE)
+            } else {
+                listOf(LayerAnimation.NONE, LayerAnimation.PULSE, LayerAnimation.SLIDE_IN, LayerAnimation.FADE_CYCLE)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                animOptions.forEach { anim ->
+                    val selected = layer.animation == anim
+                    Surface(
+                        color = if (selected) SignalCyan else ConsoleSurface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, if (selected) SignalCyan else ConsoleBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clickable { onUpdate(layer.copy(animation = anim)) }
+                            .testTag("layer_anim_${anim.id}"),
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                            Text(
+                                text = anim.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) ObsidianBg else StudioTextPrimary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+            if (layer.animation != LayerAnimation.NONE) {
+                LabeledSlider(
+                    label = "Animation Speed",
+                    valueText = "${String.format(java.util.Locale.US, "%.1f", layer.animationSpeed)}×",
+                    value = layer.animationSpeed,
+                    valueRange = 0.5f..2.5f,
+                    onValueChange = { onUpdate(layer.copy(animationSpeed = it)) },
+                )
+            }
         }
     }
 }

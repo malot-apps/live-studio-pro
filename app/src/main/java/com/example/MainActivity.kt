@@ -3,6 +3,7 @@ package com.example
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -23,7 +24,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.io.File
 import com.example.model.BroadcastState
 import com.example.model.LayerType
 import com.example.ui.StudioScreen
@@ -48,6 +51,9 @@ class MainActivity : ComponentActivity() {
                 val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
                 val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()
                 val videoPlaybackState by studioViewModel.videoPlaybackState.collectAsStateWithLifecycle()
+                val networkHealth by studioViewModel.networkHealth.collectAsStateWithLifecycle()
+                val recordingState by studioViewModel.recordingState.collectAsStateWithLifecycle()
+                val recordings by studioViewModel.recordings.collectAsStateWithLifecycle()
 
                 var pendingLayerImageType by remember { mutableStateOf<LayerType?>(null) }
 
@@ -59,8 +65,8 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // Keep screen awake during live broadcast or active screen capture
-                val keepAwake = broadcastState is BroadcastState.Live || isScreenCaptureActive
+                // Keep screen awake during live broadcast, recording, or active screen capture
+                val keepAwake = broadcastState is BroadcastState.Live || isScreenCaptureActive || recordingState.isRecording
                 DisposableEffect(keepAwake) {
                     if (keepAwake) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -126,6 +132,21 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         studioViewModel.addLocalVideos(uris)
+                    }
+                }
+
+                // Zero-permission SAF audio picker for Background Music Deck
+                val bgmAudioPicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument(),
+                ) { uri ->
+                    uri?.let {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(
+                                it,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                            )
+                        }
+                        studioViewModel.setBgmUri(it)
                     }
                 }
 
@@ -201,8 +222,35 @@ class MainActivity : ComponentActivity() {
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                         )
                     },
+                    networkHealth = networkHealth,
+                    recordingState = recordingState,
+                    recordings = recordings,
+                    onPickBgmAudio = { bgmAudioPicker.launch(arrayOf("audio/*")) },
+                    onPlayRecording = { path -> launchRecordingIntent(path, share = false) },
+                    onShareRecording = { path -> launchRecordingIntent(path, share = true) },
                 )
             }
+        }
+    }
+
+    private fun launchRecordingIntent(filePath: String, share: Boolean) {
+        runCatching {
+            val file = File(filePath)
+            if (!file.exists()) return
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            val intent = if (share) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "video/mp4"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/mp4")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            startActivity(Intent.createChooser(intent, if (share) "Share Recording" else "Play Recording"))
         }
     }
 

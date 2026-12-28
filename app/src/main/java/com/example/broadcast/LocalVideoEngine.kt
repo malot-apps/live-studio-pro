@@ -508,6 +508,8 @@ class LocalVideoEngine(
             var width = 0
             var height = 0
             var rotationDeg = 0
+            val itemId = UUID.randomUUID().toString()
+            var thumbPath: String? = null
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -515,6 +517,22 @@ class LocalVideoEngine(
                 width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                 height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                 rotationDeg = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                // Generate real thumbnail frame from 1s (or 0s for short clips)
+                val frameUs = if (durationMs > 1500L) 1_000_000L else 0L
+                val rawThumb = retriever.getFrameAtTime(frameUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                if (rawThumb != null) {
+                    val targetW = 240
+                    val targetH = ((rawThumb.height.toFloat() / rawThumb.width.coerceAtLeast(1)) * targetW).toInt().coerceIn(90, 320)
+                    val scaled = Bitmap.createScaledBitmap(rawThumb, targetW, targetH, true)
+                    val thumbDir = java.io.File(context.cacheDir, "thumbs").apply { if (!exists()) mkdirs() }
+                    val thumbFile = java.io.File(thumbDir, "$itemId.jpg")
+                    java.io.FileOutputStream(thumbFile).use { out ->
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    }
+                    if (scaled !== rawThumb) scaled.recycle()
+                    rawThumb.recycle()
+                    thumbPath = thumbFile.absolutePath
+                }
             } catch (_: Exception) {
                 // Keep safe defaults if container metadata is unreadable
             } finally {
@@ -522,13 +540,14 @@ class LocalVideoEngine(
             }
 
             return PlaylistVideoItem(
-                id = UUID.randomUUID().toString(),
+                id = itemId,
                 uriString = uri.toString(),
                 title = title,
                 durationMs = durationMs,
                 width = width,
                 height = height,
                 rotationDeg = ((rotationDeg % 360) + 360) % 360,
+                thumbnailPath = thumbPath,
             )
         }
     }

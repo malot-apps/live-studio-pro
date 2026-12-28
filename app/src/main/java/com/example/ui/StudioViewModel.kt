@@ -1,29 +1,45 @@
 package com.example.ui
 
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
+import androidx.core.app.NotificationCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
+import com.example.broadcast.BackgroundMusicEngine
 import com.example.broadcast.BroadcastForegroundService
 import com.example.broadcast.LiveBroadcastEngine
 import com.example.broadcast.LocalVideoEngine
+import com.example.broadcast.NetworkMonitor
 import com.example.data.StudioPreferencesRepository
+import com.example.model.AudioMixSettings
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
 import com.example.model.ConnectionProbeResult
 import com.example.model.FacebookEmbedAnalysis
+import com.example.model.LayerAnimation
 import com.example.model.LayerType
 import com.example.model.LogLevel
+import com.example.model.NetworkHealth
 import com.example.model.OutputFormat
+import com.example.model.PipLayout
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
 import com.example.model.ProbeStatus
+import com.example.model.RecordedVideoItem
+import com.example.model.RecordingState
 import com.example.model.RtmpSettings
+import com.example.model.ScheduleAction
+import com.example.model.ScheduledStreamState
 import com.example.model.SourceTransform
 import com.example.model.StreamPreset
 import com.example.model.StudioLayer
+import com.example.model.StudioScene
 import com.example.model.StudioTab
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
@@ -32,6 +48,8 @@ import com.example.util.HlsUrlValidator
 import com.example.util.HlsValidationResult
 import com.example.util.PlaylistController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -46,13 +64,18 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 data class StudioUiState(
-    val activeTab: StudioTab = StudioTab.SOURCES,
+    val activeTab: StudioTab = StudioTab.SCENES,
     val outputFormat: OutputFormat = OutputFormat.LANDSCAPE_16_9,
     val activeSource: VideoSourceType = VideoSourceType.NONE,
+    val pipLayout: PipLayout = PipLayout.NONE,
+    val pipScale: Float = 0.28f,
     val mediaSourceUri: String? = null,
     val sourceTransform: SourceTransform = SourceTransform(),
     val layers: List<StudioLayer> = emptyList(),
     val selectedLayerId: String? = null,
+    val scenes: List<StudioScene> = emptyList(),
+    val activeSceneId: String = "",
+    val audioMix: AudioMixSettings = AudioMixSettings(),
     val rtmpSettings: RtmpSettings = RtmpSettings(),
     val facebookInput: String = "",
     val facebookAnalysis: FacebookEmbedAnalysis = FacebookEmbedParser.analyze(""),
@@ -69,13 +92,16 @@ data class StudioUiState(
     val playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
     val hlsUrlInput: String = "",
     val hlsValidation: HlsValidationResult = HlsValidationResult(isValid = false),
+    val scheduledState: ScheduledStreamState = ScheduledStreamState(),
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = StudioPreferencesRepository(application)
+    private val networkMonitor = NetworkMonitor(application)
     private val logSeq = AtomicLong(1)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private var scheduleJob: Job? = null
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
@@ -87,6 +113,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val broadcastState: StateFlow<BroadcastState> = broadcastEngine.broadcastState
     val screenPreviewBitmap: StateFlow<Bitmap?> = broadcastEngine.screenPreviewBitmap
     val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
+    val networkHealth: StateFlow<NetworkHealth> = networkMonitor.networkHealth
+    val recordingState: StateFlow<RecordingState> = broadcastEngine.recordingState
+    val recordings: StateFlow<List<RecordedVideoItem>> = broadcastEngine.recordings
 
     val localVideoEngine = LocalVideoEngine(
         context = application,
@@ -105,41 +134,76 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         onLog = { level, message -> appendLog(level, message) },
     )
 
+    private val bgmEngine = BackgroundMusicEngine(
+        context = application,
+        onBgmPcm44kStereo = { pcm -> broadcastEngine.pushBgmPcm(pcm) },
+        onPlayingChanged = { playing ->
+            _uiState.update { s ->
+                val mix = s.audioMix.copy(bgmPlaying = playing)
+                broadcastEngine.currentAudioMix = mix
+                s.copy(audioMix = mix)
+            }
+        },
+        onLog = { level, message -> appendLog(level, message) },
+    )
+
     private val localVideoEngineOrNull: LocalVideoEngine?
         get() = runCatching { localVideoEngine }.getOrNull()
 
     val videoPlaybackState: StateFlow<VideoPlaybackState> = localVideoEngine.playbackState
 
     init {
+        networkMonitor.start()
         BroadcastForegroundService.onStopRequested = {
             localVideoEngine.setBroadcastFrameCapture(false)
             broadcastEngine.stopBroadcast()
             broadcastEngine.stopScreenCapture()
         }
-        appendLog(LogLevel.INFO, "Live Studio Pro engine initialized (on-device processing).")
+        appendLog(LogLevel.INFO, "Live Studio Pro v2.0 initialized (on-device processing).")
 
         viewModelScope.launch {
             val saved = repository.configFlow.first()
             val analysis = FacebookEmbedParser.analyze(saved.facebookInput)
             val hlsCheck = if (saved.hlsUrl.isNotBlank()) HlsUrlValidator.validate(saved.hlsUrl) else HlsValidationResult(false)
+            val activeScene = saved.scenes.firstOrNull { it.id == saved.activeSceneId } ?: saved.scenes.firstOrNull()
+            val initialLayers = activeScene?.layers ?: saved.layers
+            val initialFormat = activeScene?.outputFormat ?: saved.outputFormat
+            val initialPip = activeScene?.pipLayout ?: PipLayout.NONE
+            val initialPipScale = activeScene?.pipScale ?: 0.28f
+
             _uiState.update {
                 it.copy(
                     rtmpSettings = saved.rtmpSettings,
-                    outputFormat = saved.outputFormat,
+                    outputFormat = initialFormat,
                     facebookInput = saved.facebookInput,
                     facebookAnalysis = analysis,
-                    layers = saved.layers,
-                    selectedLayerId = saved.layers.firstOrNull()?.id,
+                    layers = initialLayers,
+                    selectedLayerId = initialLayers.firstOrNull()?.id,
+                    scenes = saved.scenes,
+                    activeSceneId = activeScene?.id.orEmpty(),
+                    pipLayout = initialPip,
+                    pipScale = initialPipScale,
+                    audioMix = saved.audioMix,
+                    isMicMuted = saved.audioMix.masterMuted,
                     hlsUrlInput = saved.hlsUrl,
                     hlsValidation = hlsCheck,
                     playbackEndMode = saved.playbackEndMode,
                     playlist = saved.playlist,
                 )
             }
-            broadcastEngine.currentLayers = saved.layers
+            broadcastEngine.currentLayers = initialLayers
+            broadcastEngine.currentPipLayout = initialPip
+            broadcastEngine.currentPipScale = initialPipScale
+            broadcastEngine.currentAudioMix = saved.audioMix
+            broadcastEngine.currentMicMuted = saved.audioMix.masterMuted
             broadcastEngine.setPlaybackEndModeLabel(saved.playbackEndMode.label)
+            bgmEngine.setLoop(saved.audioMix.bgmLoop)
+            bgmEngine.setVolume(saved.audioMix.bgmVolume, saved.audioMix.masterMuted)
             localVideoEngine.setEndMode(saved.playbackEndMode)
             localVideoEngine.setPlaylist(saved.playlist)
+            if (!saved.audioMix.bgmUriString.isNullOrBlank()) {
+                bgmEngine.loadTrack(saved.audioMix.bgmUriString, autoPlay = false)
+            }
         }
     }
 
@@ -157,10 +221,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleMicMute() {
         val next = !_uiState.value.isMicMuted
-        _uiState.update { it.copy(isMicMuted = next) }
+        val nextMix = _uiState.value.audioMix.copy(masterMuted = next)
+        _uiState.update { it.copy(isMicMuted = next, audioMix = nextMix) }
         broadcastEngine.currentMicMuted = next
+        broadcastEngine.currentAudioMix = nextMix
         localVideoEngine.setMuted(next)
-        appendLog(LogLevel.INFO, if (next) "Audio muted." else "Audio unmuted.")
+        bgmEngine.setVolume(nextMix.bgmVolume, next)
+        viewModelScope.launch { repository.saveAudioMix(nextMix) }
+        appendLog(LogLevel.INFO, if (next) "Master audio muted." else "Master audio unmuted.")
     }
 
     fun clearStatusBanner() {
@@ -198,6 +266,287 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             sourceModeId = source.id,
         )
         appendLog(LogLevel.INFO, "Source switched to ${source.label}.")
+    }
+
+    // --- Scenes & PiP Layouts ---
+
+    fun switchScene(sceneId: String) {
+        val scene = _uiState.value.scenes.firstOrNull { it.id == sceneId } ?: return
+        _uiState.update {
+            it.copy(
+                activeSceneId = scene.id,
+                outputFormat = scene.outputFormat,
+                pipLayout = scene.pipLayout,
+                pipScale = scene.pipScale,
+                sourceTransform = scene.sourceTransform,
+                layers = scene.layers,
+                selectedLayerId = scene.layers.firstOrNull()?.id,
+                statusBanner = "Switched to scene: ${scene.name}",
+            )
+        }
+        broadcastEngine.currentLayers = scene.layers
+        broadcastEngine.currentTransform = scene.sourceTransform
+        broadcastEngine.currentPipLayout = scene.pipLayout
+        broadcastEngine.currentPipScale = scene.pipScale
+        if (scene.sourceType != VideoSourceType.NONE && scene.sourceType != VideoSourceType.SCREEN_CAPTURE) {
+            setActiveSource(scene.sourceType)
+        }
+        viewModelScope.launch {
+            repository.saveScenes(_uiState.value.scenes, scene.id)
+            repository.saveLayers(scene.layers)
+            repository.saveOutputFormat(scene.outputFormat)
+        }
+        appendLog(LogLevel.OK, "Scene switched live → '${scene.name}'.")
+    }
+
+    fun saveCurrentToScene() {
+        val state = _uiState.value
+        val activeId = state.activeSceneId
+        val updated = state.scenes.map { s ->
+            if (s.id == activeId) {
+                s.copy(
+                    sourceType = state.activeSource,
+                    pipLayout = state.pipLayout,
+                    pipScale = state.pipScale,
+                    outputFormat = state.outputFormat,
+                    sourceTransform = state.sourceTransform,
+                    layers = state.layers,
+                )
+            } else {
+                s
+            }
+        }
+        _uiState.update { it.copy(scenes = updated, statusBanner = "Saved current layout to active scene.") }
+        viewModelScope.launch { repository.saveScenes(updated, activeId) }
+        appendLog(LogLevel.OK, "Active scene updated with current source, PiP & layers.")
+    }
+
+    fun addScene(name: String) {
+        val state = _uiState.value
+        val newScene = StudioScene(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifBlank { "Scene ${state.scenes.size + 1}" },
+            sourceType = state.activeSource,
+            pipLayout = state.pipLayout,
+            pipScale = state.pipScale,
+            outputFormat = state.outputFormat,
+            sourceTransform = state.sourceTransform,
+            layers = state.layers,
+        )
+        val updated = state.scenes + newScene
+        _uiState.update { it.copy(scenes = updated, activeSceneId = newScene.id) }
+        viewModelScope.launch { repository.saveScenes(updated, newScene.id) }
+        appendLog(LogLevel.OK, "Created scene '${newScene.name}'.")
+    }
+
+    fun duplicateScene(sceneId: String) {
+        val state = _uiState.value
+        val src = state.scenes.firstOrNull { it.id == sceneId } ?: return
+        val copy = src.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${src.name} Copy",
+            layers = src.layers.map { it.copy(id = UUID.randomUUID().toString()) },
+        )
+        val updated = state.scenes + copy
+        _uiState.update { it.copy(scenes = updated, activeSceneId = copy.id) }
+        viewModelScope.launch { repository.saveScenes(updated, copy.id) }
+        appendLog(LogLevel.OK, "Duplicated scene '${src.name}'.")
+    }
+
+    fun renameScene(sceneId: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        val updated = _uiState.value.scenes.map { if (it.id == sceneId) it.copy(name = trimmed) else it }
+        _uiState.update { it.copy(scenes = updated) }
+        viewModelScope.launch { repository.saveScenes(updated, _uiState.value.activeSceneId) }
+    }
+
+    fun deleteScene(sceneId: String) {
+        val state = _uiState.value
+        if (state.scenes.size <= 1) return
+        val updated = state.scenes.filterNot { it.id == sceneId }
+        val nextId = if (state.activeSceneId == sceneId) updated.first().id else state.activeSceneId
+        _uiState.update { it.copy(scenes = updated, activeSceneId = nextId) }
+        viewModelScope.launch { repository.saveScenes(updated, nextId) }
+        appendLog(LogLevel.INFO, "Scene deleted.")
+    }
+
+    fun setPipLayout(layout: PipLayout) {
+        _uiState.update { it.copy(pipLayout = layout) }
+        broadcastEngine.currentPipLayout = layout
+        appendLog(LogLevel.INFO, "PiP layout set to ${layout.label}.")
+    }
+
+    fun setPipScale(scale: Float) {
+        val clamped = scale.coerceIn(0.18f, 0.42f)
+        _uiState.update { it.copy(pipScale = clamped) }
+        broadcastEngine.currentPipScale = clamped
+    }
+
+    // --- Audio Mixer & Background Music ---
+
+    fun updateAudioMix(mix: AudioMixSettings) {
+        val prevLoop = _uiState.value.audioMix.bgmLoop
+        _uiState.update { it.copy(audioMix = mix, isMicMuted = mix.masterMuted) }
+        broadcastEngine.currentAudioMix = mix
+        broadcastEngine.currentMicMuted = mix.masterMuted
+        localVideoEngine.setMuted(mix.masterMuted)
+        bgmEngine.setVolume(mix.bgmVolume, mix.masterMuted)
+        if (mix.bgmLoop != prevLoop) bgmEngine.setLoop(mix.bgmLoop)
+        viewModelScope.launch { repository.saveAudioMix(mix) }
+    }
+
+    fun setBgmUri(uri: Uri) {
+        val title = bgmEngine.loadTrack(uri.toString(), autoPlay = true)
+        val mix = _uiState.value.audioMix.copy(
+            bgmUriString = uri.toString(),
+            bgmTitle = title,
+            bgmPlaying = true,
+        )
+        updateAudioMix(mix)
+    }
+
+    fun toggleBgmPlayPause() = bgmEngine.togglePlayPause()
+
+    fun clearBgm() {
+        bgmEngine.stopAndClear()
+        val mix = _uiState.value.audioMix.copy(
+            bgmUriString = null,
+            bgmTitle = "",
+            bgmPlaying = false,
+        )
+        updateAudioMix(mix)
+    }
+
+    // --- Local MP4 Recording ---
+
+    fun toggleRecording() {
+        if (recordingState.value.isRecording) {
+            val saved = broadcastEngine.stopRecording()
+            _uiState.update {
+                it.copy(statusBanner = if (saved != null) "Recording saved: ${saved.name}" else "Recording stopped.")
+            }
+            return
+        }
+        val state = _uiState.value
+        val ctx = getApplication<Application>()
+        val isCamera = state.activeSource == VideoSourceType.CAMERA_BACK ||
+            state.activeSource == VideoSourceType.CAMERA_FRONT ||
+            state.pipLayout.isEnabled
+        val isLocalOrHls = state.activeSource == VideoSourceType.LOCAL_VIDEO || state.activeSource == VideoSourceType.HLS_STREAM
+        if (isLocalOrHls) {
+            localVideoEngine.setBroadcastFrameCapture(true, state.rtmpSettings.fps)
+        }
+        if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing) {
+            BroadcastForegroundService.start(
+                context = ctx,
+                isStreaming = false,
+                mediaProjection = isScreenCaptureActive.value,
+                camera = isCamera && state.hasCameraPermission,
+                mic = !isLocalOrHls && state.hasMicPermission && state.rtmpSettings.audioEnabled,
+            )
+        }
+        val ok = broadcastEngine.startRecording(
+            settings = state.rtmpSettings,
+            format = state.outputFormat,
+            hasMicPermission = state.hasMicPermission,
+        )
+        if (!ok) {
+            _uiState.update { it.copy(statusBanner = "Could not start MP4 recording.") }
+        }
+    }
+
+    fun deleteRecording(filePath: String) {
+        if (broadcastEngine.recorder.deleteRecording(filePath)) {
+            appendLog(LogLevel.INFO, "Deleted saved recording.")
+        }
+    }
+
+    // --- Explicit Scheduled Stream / Record ---
+
+    fun scheduleStream(delayMinutes: Int, action: ScheduleAction, label: String) {
+        scheduleJob?.cancel()
+        val totalSec = (delayMinutes.coerceAtLeast(1) * 60).toLong()
+        val targetMs = System.currentTimeMillis() + totalSec * 1000L
+        _uiState.update {
+            it.copy(
+                scheduledState = ScheduledStreamState(
+                    isScheduled = true,
+                    targetTimeMs = targetMs,
+                    remainingSec = totalSec,
+                    action = action,
+                    label = label,
+                ),
+                statusBanner = "Scheduled '${action.label}' in $delayMinutes min.",
+            )
+        }
+        appendLog(LogLevel.OK, "Scheduled ${action.label} in $delayMinutes min ($label).")
+
+        scheduleJob = viewModelScope.launch {
+            var remaining = totalSec
+            while (remaining > 0L) {
+                delay(1000L)
+                remaining = ((targetMs - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
+                _uiState.update { s ->
+                    s.copy(scheduledState = s.scheduledState.copy(remainingSec = remaining))
+                }
+            }
+            _uiState.update { it.copy(scheduledState = ScheduledStreamState()) }
+            postScheduleNotification(label, action)
+            when (action) {
+                ScheduleAction.START_STREAM -> {
+                    appendLog(LogLevel.OK, "Schedule triggered — starting live broadcast.")
+                    toggleBroadcast()
+                }
+                ScheduleAction.START_RECORD -> {
+                    appendLog(LogLevel.OK, "Schedule triggered — starting local MP4 recording.")
+                    if (!recordingState.value.isRecording) toggleRecording()
+                }
+                ScheduleAction.NOTIFY_ONLY -> {
+                    appendLog(LogLevel.OK, "Schedule reminder fired: $label")
+                    _uiState.update { it.copy(statusBanner = "Reminder: $label") }
+                }
+            }
+        }
+    }
+
+    fun cancelSchedule() {
+        scheduleJob?.cancel()
+        scheduleJob = null
+        _uiState.update {
+            it.copy(
+                scheduledState = ScheduledStreamState(),
+                statusBanner = "Scheduled task canceled.",
+            )
+        }
+        appendLog(LogLevel.INFO, "Scheduled stream/record canceled.")
+    }
+
+    private fun postScheduleNotification(label: String, action: ScheduleAction) {
+        runCatching {
+            val ctx = getApplication<Application>()
+            val mgr = ctx.getSystemService(NotificationManager::class.java) ?: return
+            val channelId = "live_studio_schedule"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mgr.createNotificationChannel(
+                    NotificationChannel(
+                        channelId,
+                        ctx.getString(R.string.channel_schedule_name),
+                        NotificationManager.IMPORTANCE_HIGH,
+                    ).apply {
+                        description = ctx.getString(R.string.channel_schedule_desc)
+                    },
+                )
+            }
+            val notif = NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(ctx.getString(R.string.notif_schedule_title))
+                .setContentText("$label (${action.label})")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .build()
+            mgr.notify(2042, notif)
+        }
     }
 
     // --- Local Video (MP4), Playlist & M3U8/HLS ---
@@ -339,7 +688,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             context = ctx,
             isStreaming = broadcastState.value is BroadcastState.Live || broadcastState.value is BroadcastState.Publishing,
             mediaProjection = true,
-            camera = false,
+            camera = _uiState.value.pipLayout.isEnabled && _uiState.value.hasCameraPermission,
             mic = _uiState.value.hasMicPermission,
         )
     }
@@ -349,7 +698,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.activeSource == VideoSourceType.SCREEN_CAPTURE) {
             _uiState.update { it.copy(activeSource = VideoSourceType.NONE) }
         }
-        if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing) {
+        if (broadcastState.value !is BroadcastState.Live && broadcastState.value !is BroadcastState.Publishing && !recordingState.value.isRecording) {
             BroadcastForegroundService.stop(getApplication())
         }
     }
@@ -389,12 +738,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateFacebookInput(raw: String) {
         val analysis = FacebookEmbedParser.analyze(raw)
-        _uiState.update {
-            it.copy(
-                facebookInput = raw,
-                facebookAnalysis = analysis,
-            )
-        }
+        _uiState.update { it.copy(facebookInput = raw, facebookAnalysis = analysis) }
         viewModelScope.launch { repository.saveFacebookInput(raw) }
     }
 
@@ -440,7 +784,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 bgColorArgb = 0xCC0A0D12L,
                 textColorArgb = 0xFFFFFFFFL,
                 offsetX = 0f,
-                offsetY = 0.0f,
+                offsetY = 0f,
             )
             LayerType.LOWER_THIRD -> StudioLayer(
                 id = UUID.randomUUID().toString(),
@@ -452,7 +796,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 bgColorArgb = 0xE00A0D12L,
                 accentColorArgb = 0xFF00D4FFL,
                 offsetX = -0.10f,
-                offsetY = 0.30f,
+                offsetY = 0.28f,
+            )
+            LayerType.TICKER -> StudioLayer(
+                id = UUID.randomUUID().toString(),
+                name = "Ticker $count",
+                type = type,
+                text = "Live Studio Pro • Direct RTMPS Broadcasting • No VPS Required",
+                subtitle = "LIVE",
+                fontSizeSp = 14f,
+                bgColorArgb = 0xE60A0D12L,
+                accentColorArgb = 0xFF00D4FFL,
+                offsetX = 0f,
+                offsetY = 0.43f,
+                animation = LayerAnimation.SCROLL,
+                animationSpeed = 1f,
             )
             LayerType.WATERMARK -> StudioLayer(
                 id = UUID.randomUUID().toString(),
@@ -463,7 +821,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 opacity = 0.65f,
                 bgColorArgb = 0x800A0D12L,
                 offsetX = 0.28f,
-                offsetY = 0.36f,
+                offsetY = -0.36f,
                 scale = 0.9f,
             )
             LayerType.LOGO -> StudioLayer(
@@ -569,9 +927,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun applyFacebookRtmpsPreset() {
-        val updated = _uiState.value.rtmpSettings.copy(
-            serverUrl = RtmpSettings.DEFAULT_FACEBOOK_RTMP_URL,
-        )
+        val updated = _uiState.value.rtmpSettings.copy(serverUrl = RtmpSettings.DEFAULT_FACEBOOK_RTMP_URL)
         updateRtmpSettings(updated)
         appendLog(LogLevel.INFO, "Applied official Facebook Live RTMPS endpoint.")
     }
@@ -655,8 +1011,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
+        if (recordingState.value.isRecording) {
+            broadcastEngine.stopRecording()
+        }
+
         val ctx = getApplication<Application>()
-        val isCamera = state.activeSource == VideoSourceType.CAMERA_BACK || state.activeSource == VideoSourceType.CAMERA_FRONT
+        val isCamera = state.activeSource == VideoSourceType.CAMERA_BACK ||
+            state.activeSource == VideoSourceType.CAMERA_FRONT ||
+            state.pipLayout.isEnabled
         val isLocalOrHls = state.activeSource == VideoSourceType.LOCAL_VIDEO || state.activeSource == VideoSourceType.HLS_STREAM
         if (isLocalOrHls) {
             localVideoEngine.setBroadcastFrameCapture(true, state.rtmpSettings.fps)
@@ -700,6 +1062,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        scheduleJob?.cancel()
+        networkMonitor.stop()
+        bgmEngine.release()
         BroadcastForegroundService.onStopRequested = null
         localVideoEngine.release()
         broadcastEngine.release()

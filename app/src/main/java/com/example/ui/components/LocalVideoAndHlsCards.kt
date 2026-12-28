@@ -43,10 +43,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import java.io.File
 import com.example.model.PlaybackEndMode
 import com.example.model.PlaylistVideoItem
 import com.example.model.VideoPlaybackState
@@ -287,9 +291,37 @@ fun LocalVideoPlaylistCard(
                                 .testTag("playlist_item_$idx"),
                         ) {
                             Row(
-                                modifier = Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                modifier = Modifier.padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                Surface(
+                                    color = ObsidianBg,
+                                    shape = RoundedCornerShape(6.dp),
+                                    border = BorderStroke(1.dp, ConsoleBorder),
+                                    modifier = Modifier.size(width = 56.dp, height = 36.dp),
+                                ) {
+                                    val thumbFile = item.thumbnailPath?.let { File(it) }
+                                    if (thumbFile != null && thumbFile.exists()) {
+                                        AsyncImage(
+                                            model = thumbFile,
+                                            contentDescription = "Thumbnail for ${item.title}",
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp)),
+                                        )
+                                    } else {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Movie,
+                                                contentDescription = null,
+                                                tint = StudioTextMuted,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "${idx + 1}. ${item.title}",
