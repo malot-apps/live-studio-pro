@@ -79,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.BroadcastState
 import com.example.model.LayerType
 import com.example.model.StudioTab
+import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
 import com.example.ui.components.CanvasPanel
 import com.example.ui.components.LayersPanel
@@ -109,6 +110,8 @@ fun StudioScreen(
     onRequestCameraPermission: () -> Unit,
     onPickMediaImage: () -> Unit,
     onPickImageForLayer: (LayerType) -> Unit,
+    videoPlaybackState: VideoPlaybackState = VideoPlaybackState(),
+    onPickLocalVideos: () -> Unit = {},
 ) {
     // Back exits fullscreen preview before leaving app
     BackHandler(enabled = uiState.isFullscreenPreview) {
@@ -170,6 +173,7 @@ fun StudioScreen(
                         onTransformLayer = viewModel::transformLayerByGesture,
                         onCameraFrame = viewModel::updateCameraFrame,
                         onRequestCameraPermission = onRequestCameraPermission,
+                        onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
                         modifier = Modifier.weight(1f),
                     )
                     HorizontalDivider(color = ConsoleBorder, thickness = 1.dp)
@@ -206,6 +210,8 @@ fun StudioScreen(
                         onRequestScreenCapture = onRequestScreenCapture,
                         onPickMediaImage = onPickMediaImage,
                         onPickImageForLayer = onPickImageForLayer,
+                        videoPlaybackState = videoPlaybackState,
+                        onPickLocalVideos = onPickLocalVideos,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -251,6 +257,7 @@ fun StudioScreen(
                         onTransformLayer = viewModel::transformLayerByGesture,
                         onCameraFrame = viewModel::updateCameraFrame,
                         onRequestCameraPermission = onRequestCameraPermission,
+                        onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(0.42f),
@@ -291,6 +298,8 @@ fun StudioScreen(
                             onRequestScreenCapture = onRequestScreenCapture,
                             onPickMediaImage = onPickMediaImage,
                             onPickImageForLayer = onPickImageForLayer,
+                            videoPlaybackState = videoPlaybackState,
+                            onPickLocalVideos = onPickLocalVideos,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -336,6 +345,7 @@ private fun FullscreenPreviewLayout(
             onTransformLayer = viewModel::transformLayerByGesture,
             onCameraFrame = viewModel::updateCameraFrame,
             onRequestCameraPermission = onRequestCameraPermission,
+            onAttachVideoTextureView = viewModel.localVideoEngine::attachTextureView,
             modifier = Modifier.weight(1f),
         )
         StudioActionDock(
@@ -662,6 +672,8 @@ private fun ActivePanelContent(
     onRequestScreenCapture: () -> Unit,
     onPickMediaImage: () -> Unit,
     onPickImageForLayer: (LayerType) -> Unit,
+    videoPlaybackState: VideoPlaybackState,
+    onPickLocalVideos: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     when (uiState.activeTab) {
@@ -679,6 +691,22 @@ private fun ActivePanelContent(
             onResetTransform = viewModel::resetSourceTransform,
             onFacebookInputChange = viewModel::updateFacebookInput,
             onLoadFacebookEmbed = viewModel::loadFacebookEmbedToStage,
+            playlist = uiState.playlist,
+            videoPlaybackState = videoPlaybackState,
+            playbackEndMode = uiState.playbackEndMode,
+            hlsUrlInput = uiState.hlsUrlInput,
+            hlsValidation = uiState.hlsValidation,
+            onPickLocalVideos = onPickLocalVideos,
+            onSelectPlaylistVideo = viewModel::playPlaylistItem,
+            onRemovePlaylistVideo = viewModel::removePlaylistItem,
+            onMovePlaylistVideo = viewModel::movePlaylistItem,
+            onSetPlaybackEndMode = viewModel::setPlaybackEndMode,
+            onToggleVideoPlayPause = viewModel::toggleVideoPlayPause,
+            onSeekVideoTo = viewModel::seekVideoTo,
+            onPrevVideo = viewModel::playPreviousVideo,
+            onNextVideo = viewModel::playNextVideo,
+            onHlsUrlChange = viewModel::updateHlsUrlInput,
+            onLoadHlsStream = viewModel::loadHlsStreamToStage,
             modifier = modifier,
         )
 
@@ -704,6 +732,7 @@ private fun ActivePanelContent(
             onSelectFormat = viewModel::setOutputFormat,
             onUpdateSettings = viewModel::updateRtmpSettings,
             onToggleSafeGrid = viewModel::toggleSafeGrid,
+            onApplyStreamPreset = viewModel::applyStreamPreset,
             modifier = modifier,
         )
 

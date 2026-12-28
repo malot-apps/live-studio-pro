@@ -29,6 +29,9 @@ import com.example.model.PublishStage
 import com.example.model.RtmpSettings
 import com.example.model.SourceTransform
 import com.example.model.StudioLayer
+import com.example.model.VideoSourceType
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,10 +81,36 @@ class LiveBroadcastEngine(
     private var latestImageSourceBitmap: Bitmap? = null
 
     @Volatile
+    private var latestLocalVideoBitmap: Bitmap? = null
+
+    @Volatile
     private var useCameraFrame: Boolean = false
 
     @Volatile
     private var useImageFrame: Boolean = false
+
+    @Volatile
+    private var useLocalVideoFrame: Boolean = false
+
+    @Volatile
+    private var activeSourceModeId: String = VideoSourceType.NONE.id
+
+    @Volatile
+    private var playbackEndModeLabel: String = ""
+
+    @Volatile
+    private var externalDecoderFrames: Long = 0L
+
+    @Volatile
+    private var externalDecoderErrors: Long = 0L
+
+    @Volatile
+    private var externalLastDecoderError: String = ""
+
+    @Volatile
+    private var activeKeyframeIntervalSec: Int = 2
+
+    private val externalPcmQueue = ArrayBlockingQueue<ByteArray>(64)
 
     // MediaProjection state
     private var mediaProjection: MediaProjection? = null
@@ -125,9 +154,39 @@ class LiveBroadcastEngine(
         latestImageSourceBitmap = uriString?.let { compositor.loadCachedBitmap(it) }
     }
 
-    fun setActiveSourceMode(isCamera: Boolean, isImage: Boolean) {
+    fun setLocalVideoFrame(bitmap: Bitmap?) {
+        latestLocalVideoBitmap = bitmap
+    }
+
+    fun pushExternalPcm(pcm44kStereo: ByteArray) {
+        if (!running.get() || !useLocalVideoFrame) return
+        if (!externalPcmQueue.offer(pcm44kStereo)) {
+            externalPcmQueue.poll()
+            externalPcmQueue.offer(pcm44kStereo)
+        }
+    }
+
+    fun setDecoderDiagnostics(frames: Long, errors: Long, lastError: String) {
+        externalDecoderFrames = frames
+        externalDecoderErrors = errors
+        externalLastDecoderError = lastError
+    }
+
+    fun setPlaybackEndModeLabel(label: String) {
+        playbackEndModeLabel = label
+    }
+
+    fun setActiveSourceMode(
+        isCamera: Boolean,
+        isImage: Boolean,
+        isLocalOrHls: Boolean = false,
+        sourceModeId: String = VideoSourceType.NONE.id,
+    ) {
         useCameraFrame = isCamera
         useImageFrame = isImage
+        useLocalVideoFrame = isLocalOrHls
+        activeSourceModeId = sourceModeId
+        if (!isLocalOrHls) externalPcmQueue.clear()
     }
 
     fun startScreenCapture(resultCode: Int, data: Intent, outputFormat: OutputFormat) {
@@ -290,6 +349,12 @@ class LiveBroadcastEngine(
         }
     }
 
+    fun stopBroadcastGracefully(reason: String) {
+        if (!running.get()) return
+        onLog(LogLevel.INFO, "Gracefully finishing broadcast: $reason")
+        stopBroadcast()
+    }
+
     fun stopBroadcast() {
         if (!running.getAndSet(false)) {
             if (_broadcastState.value !is BroadcastState.Idle) {
@@ -299,6 +364,7 @@ class LiveBroadcastEngine(
         }
         _broadcastState.value = BroadcastState.Stopping
         onLog(LogLevel.INFO, "Stopping broadcast and closing RTMP socket…")
+        externalPcmQueue.clear()
         rtmpClient.close()
         runCatching { audioThread?.interrupt() }
         runCatching { streamThread?.interrupt() }
@@ -424,6 +490,12 @@ class LiveBroadcastEngine(
         lastEncoderError = lastEncoderError,
         rtmpFailures = rtmpClient.rtmpFailures.get(),
         lastRtmpError = rtmpClient.lastRtmpError,
+        decoderFrames = externalDecoderFrames,
+        decoderErrors = externalDecoderErrors,
+        lastDecoderError = externalLastDecoderError,
+        activeSourceMode = activeSourceModeId,
+        playbackEndMode = playbackEndModeLabel,
+        keyframeIntervalSec = activeKeyframeIntervalSec,
     )
 
     private fun executeSingleBroadcastSession(
@@ -443,19 +515,22 @@ class LiveBroadcastEngine(
             val endpointLabel = "${parsed.host}:${parsed.port}/${parsed.app}"
 
             // 1. Configure hardware H.264 encoder first so we know exact codec/color-format/stride
+            val gopSec = settings.safeKeyframeIntervalSec()
+            activeKeyframeIntervalSec = gopSec
             val encCfg = createAvcEncoder(
                 width = format.width,
                 height = format.height,
                 fps = settings.fps,
                 bitrateKbps = settings.videoBitrateKbps,
+                keyframeIntervalSec = gopSec,
             )
             val encoder = encCfg.codec
             videoEncoder = encoder
             encoder.start()
-            encoderSummary = "${encCfg.name} • ${encCfg.colorFormatLabel} (${encCfg.stride}×${encCfg.sliceHeight})"
+            encoderSummary = "${encCfg.name} • ${encCfg.colorFormatLabel} (${encCfg.stride}×${encCfg.sliceHeight}) GOP ${gopSec}s"
             onLog(
                 LogLevel.INFO,
-                "H.264 encoder ready: ${format.width}×${format.height}@${settings.fps}fps ${settings.videoBitrateKbps}kbps [$encoderSummary].",
+                "H.264 encoder ready: ${format.width}×${format.height}@${settings.fps}fps ${settings.videoBitrateKbps}kbps GOP=${gopSec}s [$encoderSummary].",
             )
 
             // 2. Connect to real RTMP/RTMPS endpoint — separate Connecting vs Publishing states
@@ -493,9 +568,11 @@ class LiveBroadcastEngine(
             val startWallMs = System.currentTimeMillis()
             val mediaOriginNano = System.nanoTime()
 
-            // 3. Optionally start real AAC audio capture thread (aligned to mediaOriginNano)
+            // 3. Optionally start real AAC audio pipeline (tapped MP4/HLS PCM or real mic)
             var audioStarted = false
-            if (wantAudio) {
+            if (settings.audioEnabled && useLocalVideoFrame) {
+                audioStarted = startExternalAudioPipeline(settings.audioBitrateKbps, mediaOriginNano)
+            } else if (wantAudio) {
                 audioStarted = startAudioPipeline(settings.audioBitrateKbps, mediaOriginNano)
             } else if (settings.audioEnabled && !hasMicPermission) {
                 onLog(LogLevel.WARN, "Microphone permission not granted — streaming video only.")
@@ -595,6 +672,7 @@ class LiveBroadcastEngine(
 
                 val activeSource = when {
                     _isScreenCaptureActive.value -> _screenPreviewBitmap.value
+                    useLocalVideoFrame -> latestLocalVideoBitmap
                     useCameraFrame -> latestCameraBitmap
                     useImageFrame -> latestImageSourceBitmap
                     else -> null
@@ -717,6 +795,7 @@ class LiveBroadcastEngine(
                                                     verifiedLive = true
                                                     val srcNote = when {
                                                         _isScreenCaptureActive.value -> "screenFrames=${screenFramesCaptured.get()}"
+                                                        useLocalVideoFrame -> "decodedFrames=$externalDecoderFrames"
                                                         useCameraFrame -> "camFrames=${cameraFramesCaptured.get()}"
                                                         useImageFrame -> "localImage"
                                                         else -> "standbyCanvas"
@@ -827,6 +906,7 @@ class LiveBroadcastEngine(
         height: Int,
         fps: Int,
         bitrateKbps: Int,
+        keyframeIntervalSec: Int,
     ): EncoderConfig {
         val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val mime = MediaFormat.MIMETYPE_VIDEO_AVC
@@ -895,7 +975,7 @@ class LiveBroadcastEngine(
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, candidate.format)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps * 1000)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2) // 2s GOP for Facebook Live
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, keyframeIntervalSec.coerceIn(1, 4))
                     setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 }
                 try {
@@ -1056,6 +1136,124 @@ class LiveBroadcastEngine(
         } catch (e: Exception) {
             onLog(LogLevel.WARN, "Audio capture unavailable (${e.message}) — continuing video only.")
             false
+        }
+    }
+
+    private fun startExternalAudioPipeline(audioBitrateKbps: Int, mediaOriginNano: Long): Boolean {
+        return try {
+            val sampleRate = 44100
+            val channels = 2
+            val bytesPerSampleFrame = channels * 2
+            val silenceChunk = ByteArray(4096)
+
+            val aacFormat = MediaFormat.createAudioFormat(
+                MediaFormat.MIMETYPE_AUDIO_AAC,
+                sampleRate,
+                channels,
+            ).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, audioBitrateKbps * 1000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32768)
+            }
+            val aEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            aEncoder.configure(aacFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aEncoder.start()
+            audioEncoder = aEncoder
+
+            audioThread = Thread({
+                val info = MediaCodec.BufferInfo()
+                var headerSent = false
+                var totalSampleFrames = 0L
+                val startOffsetUs = ((System.nanoTime() - mediaOriginNano) / 1000L).coerceAtLeast(0L)
+                try {
+                    while (running.get() && rtmpClient.isConnected) {
+                        val raw = externalPcmQueue.poll(25L, TimeUnit.MILLISECONDS) ?: silenceChunk
+                        val pcm = if (currentMicMuted) {
+                            silenceChunk
+                        } else {
+                            raw
+                        }
+                        var offset = 0
+                        while (offset < pcm.size && running.get() && rtmpClient.isConnected) {
+                            val chunkLen = minOf(4096, pcm.size - offset)
+                            val ptsUs = startOffsetUs + (totalSampleFrames * 1_000_000L) / sampleRate
+                            totalSampleFrames += (chunkLen / bytesPerSampleFrame).toLong()
+                            val inIdx = aEncoder.dequeueInputBuffer(10_000)
+                            if (inIdx >= 0) {
+                                val inBuf = aEncoder.getInputBuffer(inIdx)
+                                inBuf?.clear()
+                                inBuf?.put(pcm, offset, chunkLen)
+                                aEncoder.queueInputBuffer(inIdx, 0, chunkLen, ptsUs, 0)
+                            }
+                            offset += chunkLen
+                            drainAacEncoder(aEncoder, info, sampleRate, channels) { sent ->
+                                headerSent = sent
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Handled by main loop
+                }
+            }, "LiveStudioMediaAudioEngine").apply {
+                isDaemon = true
+                start()
+            }
+            onLog(LogLevel.OK, "AAC-LC media audio encoder active (${audioBitrateKbps}kbps from video/HLS).")
+            true
+        } catch (e: Exception) {
+            onLog(LogLevel.WARN, "Media audio encoder unavailable (${e.message}) — continuing video only.")
+            false
+        }
+    }
+
+    private fun drainAacEncoder(
+        aEncoder: MediaCodec,
+        info: MediaCodec.BufferInfo,
+        sampleRate: Int,
+        channels: Int,
+        onHeaderSent: (Boolean) -> Unit,
+    ) {
+        var headerSent = rtmpClient.aacSeqHeaderSent
+        while (running.get() && rtmpClient.isConnected) {
+            val outIdx = aEncoder.dequeueOutputBuffer(info, 0)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val asc = aEncoder.outputFormat.getByteBuffer("csd-0")?.let { bufferToBytes(it) }
+                    ?: FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
+                if (!headerSent) {
+                    rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(asc))
+                    headerSent = true
+                    onHeaderSent(true)
+                    onLog(LogLevel.OK, "AAC Sequence Header sent (${asc.size}B AudioSpecificConfig).")
+                }
+            } else if (outIdx >= 0) {
+                val outBuf = aEncoder.getOutputBuffer(outIdx)
+                if (outBuf != null && info.size > 0) {
+                    outBuf.position(info.offset)
+                    outBuf.limit(info.offset + info.size)
+                    val aac = ByteArray(info.size)
+                    outBuf.get(aac)
+                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    if (isConfig) {
+                        if (!headerSent) {
+                            rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(aac))
+                            headerSent = true
+                            onHeaderSent(true)
+                        }
+                    } else {
+                        if (!headerSent) {
+                            val fallbackAsc = FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
+                            rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc))
+                            headerSent = true
+                            onHeaderSent(true)
+                        }
+                        val tsMs = (info.presentationTimeUs / 1000L).toInt().coerceAtLeast(0)
+                        rtmpClient.sendAudioPacket(FlvMuxerHelper.buildAacRawTag(aac), tsMs)
+                    }
+                }
+                aEncoder.releaseOutputBuffer(outIdx, false)
+            } else {
+                break
+            }
         }
     }
 

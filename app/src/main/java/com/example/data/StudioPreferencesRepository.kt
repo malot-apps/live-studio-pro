@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.LayerType
 import com.example.model.OutputFormat
+import com.example.model.PlaybackEndMode
+import com.example.model.PlaylistVideoItem
 import com.example.model.RtmpSettings
 import com.example.model.StudioLayer
 import kotlinx.coroutines.flow.Flow
@@ -22,6 +24,9 @@ data class PersistedStudioConfig(
     val outputFormat: OutputFormat,
     val facebookInput: String,
     val layers: List<StudioLayer>,
+    val hlsUrl: String = "",
+    val playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
+    val playlist: List<PlaylistVideoItem> = emptyList(),
 )
 
 class StudioPreferencesRepository(private val context: Context) {
@@ -33,11 +38,15 @@ class StudioPreferencesRepository(private val context: Context) {
         val VIDEO_BITRATE = intPreferencesKey("video_bitrate_kbps")
         val FPS = intPreferencesKey("fps")
         val AUDIO_BITRATE = intPreferencesKey("audio_bitrate_kbps")
+        val KEYFRAME_INTERVAL = intPreferencesKey("keyframe_interval_sec")
         val AUDIO_ENABLED = booleanPreferencesKey("audio_enabled")
         val AUTO_RECONNECT = booleanPreferencesKey("auto_reconnect")
         val OUTPUT_FORMAT = stringPreferencesKey("output_format")
         val FACEBOOK_INPUT = stringPreferencesKey("facebook_input")
         val LAYERS_JSON = stringPreferencesKey("layers_json")
+        val HLS_URL = stringPreferencesKey("hls_url")
+        val PLAYBACK_END_MODE = stringPreferencesKey("playback_end_mode")
+        val PLAYLIST_JSON = stringPreferencesKey("playlist_json")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
@@ -53,6 +62,7 @@ class StudioPreferencesRepository(private val context: Context) {
             videoBitrateKbps = prefs[Keys.VIDEO_BITRATE] ?: 2500,
             fps = prefs[Keys.FPS] ?: 30,
             audioBitrateKbps = prefs[Keys.AUDIO_BITRATE] ?: 128,
+            keyframeIntervalSec = (prefs[Keys.KEYFRAME_INTERVAL] ?: 2).coerceIn(1, 4),
             audioEnabled = prefs[Keys.AUDIO_ENABLED] ?: true,
             autoReconnect = prefs[Keys.AUTO_RECONNECT] ?: true,
         )
@@ -64,11 +74,18 @@ class StudioPreferencesRepository(private val context: Context) {
         } else {
             decodeLayers(layersJson)
         }
+        val hlsUrl = prefs[Keys.HLS_URL].orEmpty()
+        val endMode = PlaybackEndMode.fromId(prefs[Keys.PLAYBACK_END_MODE])
+        val playlistJson = prefs[Keys.PLAYLIST_JSON]
+        val playlist = if (playlistJson.isNullOrBlank()) emptyList() else decodePlaylist(playlistJson)
         PersistedStudioConfig(
             rtmpSettings = rtmp,
             outputFormat = format,
             facebookInput = fbInput,
             layers = layers,
+            hlsUrl = hlsUrl,
+            playbackEndMode = endMode,
+            playlist = playlist,
         )
     }
 
@@ -85,6 +102,7 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.VIDEO_BITRATE] = settings.videoBitrateKbps
             prefs[Keys.FPS] = settings.fps
             prefs[Keys.AUDIO_BITRATE] = settings.audioBitrateKbps
+            prefs[Keys.KEYFRAME_INTERVAL] = settings.safeKeyframeIntervalSec()
             prefs[Keys.AUDIO_ENABLED] = settings.audioEnabled
             prefs[Keys.AUTO_RECONNECT] = settings.autoReconnect
         }
@@ -107,6 +125,65 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.LAYERS_JSON] = encodeLayers(layers)
         }
     }
+
+    suspend fun saveHlsUrl(url: String) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.HLS_URL] = url
+        }
+    }
+
+    suspend fun savePlaybackEndMode(mode: PlaybackEndMode) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.PLAYBACK_END_MODE] = mode.id
+        }
+    }
+
+    suspend fun savePlaylist(items: List<PlaylistVideoItem>) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.PLAYLIST_JSON] = encodePlaylist(items)
+        }
+    }
+
+    private fun encodePlaylist(items: List<PlaylistVideoItem>): String {
+        val array = JSONArray()
+        for (item in items) {
+            array.put(
+                JSONObject().apply {
+                    put("id", item.id)
+                    put("uriString", item.uriString)
+                    put("title", item.title)
+                    put("durationMs", item.durationMs)
+                    put("width", item.width)
+                    put("height", item.height)
+                    put("rotationDeg", item.rotationDeg)
+                },
+            )
+        }
+        return array.toString()
+    }
+
+    private fun decodePlaylist(json: String): List<PlaylistVideoItem> = runCatching {
+        val array = JSONArray(json)
+        buildList {
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val uri = obj.optString("uriString")
+                if (uri.isNotBlank()) {
+                    add(
+                        PlaylistVideoItem(
+                            id = obj.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                            uriString = uri,
+                            title = obj.optString("title", "Video ${i + 1}"),
+                            durationMs = obj.optLong("durationMs", 0L),
+                            width = obj.optInt("width", 0),
+                            height = obj.optInt("height", 0),
+                            rotationDeg = obj.optInt("rotationDeg", 0),
+                        ),
+                    )
+                }
+            }
+        }
+    }.getOrDefault(emptyList())
 
     private fun encodeLayers(layers: List<StudioLayer>): String {
         val array = JSONArray()

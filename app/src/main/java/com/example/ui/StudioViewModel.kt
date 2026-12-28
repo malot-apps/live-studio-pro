@@ -3,10 +3,12 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.broadcast.BroadcastForegroundService
 import com.example.broadcast.LiveBroadcastEngine
+import com.example.broadcast.LocalVideoEngine
 import com.example.data.StudioPreferencesRepository
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
@@ -15,13 +17,20 @@ import com.example.model.FacebookEmbedAnalysis
 import com.example.model.LayerType
 import com.example.model.LogLevel
 import com.example.model.OutputFormat
+import com.example.model.PlaybackEndMode
+import com.example.model.PlaylistVideoItem
 import com.example.model.ProbeStatus
 import com.example.model.RtmpSettings
 import com.example.model.SourceTransform
+import com.example.model.StreamPreset
 import com.example.model.StudioLayer
 import com.example.model.StudioTab
+import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
 import com.example.util.FacebookEmbedParser
+import com.example.util.HlsUrlValidator
+import com.example.util.HlsValidationResult
+import com.example.util.PlaylistController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,6 +65,10 @@ data class StudioUiState(
     val statusBanner: String? = null,
     val hasCameraPermission: Boolean = false,
     val hasMicPermission: Boolean = false,
+    val playlist: List<PlaylistVideoItem> = emptyList(),
+    val playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
+    val hlsUrlInput: String = "",
+    val hlsValidation: HlsValidationResult = HlsValidationResult(isValid = false),
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -75,8 +88,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val screenPreviewBitmap: StateFlow<Bitmap?> = broadcastEngine.screenPreviewBitmap
     val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
 
+    val localVideoEngine = LocalVideoEngine(
+        context = application,
+        onVideoFrame = { bmp ->
+            broadcastEngine.setLocalVideoFrame(bmp)
+            val snap = localVideoEngineOrNull?.getDecoderSnapshot()
+            if (snap != null) {
+                broadcastEngine.setDecoderDiagnostics(snap.first, snap.second, snap.third)
+            }
+        },
+        onPcmAudio = { pcm -> broadcastEngine.pushExternalPcm(pcm) },
+        onEndReached = { reason ->
+            broadcastEngine.stopBroadcastGracefully(reason)
+            _uiState.update { it.copy(statusBanner = "Stream finished cleanly: $reason") }
+        },
+        onLog = { level, message -> appendLog(level, message) },
+    )
+
+    private val localVideoEngineOrNull: LocalVideoEngine?
+        get() = runCatching { localVideoEngine }.getOrNull()
+
+    val videoPlaybackState: StateFlow<VideoPlaybackState> = localVideoEngine.playbackState
+
     init {
         BroadcastForegroundService.onStopRequested = {
+            localVideoEngine.setBroadcastFrameCapture(false)
             broadcastEngine.stopBroadcast()
             broadcastEngine.stopScreenCapture()
         }
@@ -85,6 +121,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             val saved = repository.configFlow.first()
             val analysis = FacebookEmbedParser.analyze(saved.facebookInput)
+            val hlsCheck = if (saved.hlsUrl.isNotBlank()) HlsUrlValidator.validate(saved.hlsUrl) else HlsValidationResult(false)
             _uiState.update {
                 it.copy(
                     rtmpSettings = saved.rtmpSettings,
@@ -93,9 +130,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     facebookAnalysis = analysis,
                     layers = saved.layers,
                     selectedLayerId = saved.layers.firstOrNull()?.id,
+                    hlsUrlInput = saved.hlsUrl,
+                    hlsValidation = hlsCheck,
+                    playbackEndMode = saved.playbackEndMode,
+                    playlist = saved.playlist,
                 )
             }
             broadcastEngine.currentLayers = saved.layers
+            broadcastEngine.setPlaybackEndModeLabel(saved.playbackEndMode.label)
+            localVideoEngine.setEndMode(saved.playbackEndMode)
+            localVideoEngine.setPlaylist(saved.playlist)
         }
     }
 
@@ -115,7 +159,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val next = !_uiState.value.isMicMuted
         _uiState.update { it.copy(isMicMuted = next) }
         broadcastEngine.currentMicMuted = next
-        appendLog(LogLevel.INFO, if (next) "Microphone muted." else "Microphone unmuted.")
+        localVideoEngine.setMuted(next)
+        appendLog(LogLevel.INFO, if (next) "Audio muted." else "Audio unmuted.")
     }
 
     fun clearStatusBanner() {
@@ -138,12 +183,143 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         if (source != VideoSourceType.SCREEN_CAPTURE && isScreenCaptureActive.value) {
             broadcastEngine.stopScreenCapture()
         }
+        val isLocalOrHls = source == VideoSourceType.LOCAL_VIDEO || source == VideoSourceType.HLS_STREAM
+        if (!isLocalOrHls) {
+            localVideoEngine.setBroadcastFrameCapture(false)
+            localVideoEngine.pause()
+        } else {
+            localVideoEngine.setBroadcastFrameCapture(true, _uiState.value.rtmpSettings.fps)
+        }
         _uiState.update { it.copy(activeSource = source) }
         broadcastEngine.setActiveSourceMode(
             isCamera = source == VideoSourceType.CAMERA_BACK || source == VideoSourceType.CAMERA_FRONT,
             isImage = source == VideoSourceType.IMAGE_MEDIA,
+            isLocalOrHls = isLocalOrHls,
+            sourceModeId = source.id,
         )
         appendLog(LogLevel.INFO, "Source switched to ${source.label}.")
+    }
+
+    // --- Local Video (MP4), Playlist & M3U8/HLS ---
+
+    fun addLocalVideos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val ctx = getApplication<Application>()
+        viewModelScope.launch {
+            val extracted = withContext(Dispatchers.IO) {
+                uris.map { uri -> LocalVideoEngine.extractVideoMetadata(ctx, uri) }
+            }
+            val currentList = _uiState.value.playlist
+            val updated = currentList + extracted
+            val startIndex = if (currentList.isEmpty()) 0 else -1
+            _uiState.update { it.copy(playlist = updated) }
+            localVideoEngine.setPlaylist(updated)
+            repository.savePlaylist(updated)
+            appendLog(LogLevel.OK, "Added ${extracted.size} video(s) to playlist (${updated.size} total).")
+            if (startIndex == 0 || _uiState.value.activeSource != VideoSourceType.LOCAL_VIDEO) {
+                val playIdx = if (startIndex >= 0) startIndex else currentList.size
+                playPlaylistItem(playIdx)
+            }
+        }
+    }
+
+    fun playPlaylistItem(index: Int) {
+        val items = _uiState.value.playlist
+        if (index !in items.indices) return
+        if (isScreenCaptureActive.value) broadcastEngine.stopScreenCapture()
+        _uiState.update { it.copy(activeSource = VideoSourceType.LOCAL_VIDEO) }
+        broadcastEngine.setActiveSourceMode(
+            isCamera = false,
+            isImage = false,
+            isLocalOrHls = true,
+            sourceModeId = VideoSourceType.LOCAL_VIDEO.id,
+        )
+        localVideoEngine.setBroadcastFrameCapture(true, _uiState.value.rtmpSettings.fps)
+        localVideoEngine.loadLocalVideo(items, index, autoPlay = true)
+    }
+
+    fun removePlaylistItem(id: String) {
+        val current = _uiState.value.playlist
+        val removedIdx = current.indexOfFirst { it.id == id }
+        val updated = current.filterNot { it.id == id }
+        _uiState.update { it.copy(playlist = updated) }
+        localVideoEngine.setPlaylist(updated)
+        viewModelScope.launch { repository.savePlaylist(updated) }
+        if (updated.isEmpty()) {
+            localVideoEngine.stopPlayback()
+        } else if (removedIdx == videoPlaybackState.value.activeIndex) {
+            playPlaylistItem(removedIdx.coerceAtMost(updated.lastIndex))
+        }
+    }
+
+    fun movePlaylistItem(index: Int, moveUp: Boolean) {
+        val updated = PlaylistController.moveItem(_uiState.value.playlist, index, moveUp)
+        if (updated === _uiState.value.playlist) return
+        _uiState.update { it.copy(playlist = updated) }
+        localVideoEngine.setPlaylist(updated)
+        viewModelScope.launch { repository.savePlaylist(updated) }
+    }
+
+    fun setPlaybackEndMode(mode: PlaybackEndMode) {
+        _uiState.update { it.copy(playbackEndMode = mode) }
+        localVideoEngine.setEndMode(mode)
+        broadcastEngine.setPlaybackEndModeLabel(mode.label)
+        appendLog(LogLevel.INFO, "Playback end mode set to ${mode.label}.")
+        viewModelScope.launch { repository.savePlaybackEndMode(mode) }
+    }
+
+    fun toggleVideoPlayPause() = localVideoEngine.togglePlayPause()
+
+    fun seekVideoTo(positionMs: Long) = localVideoEngine.seekTo(positionMs)
+
+    fun playNextVideo() = localVideoEngine.playNext()
+
+    fun playPreviousVideo() = localVideoEngine.playPrevious()
+
+    fun updateHlsUrlInput(raw: String) {
+        val check = HlsUrlValidator.validate(raw)
+        _uiState.update { it.copy(hlsUrlInput = raw, hlsValidation = check) }
+        viewModelScope.launch { repository.saveHlsUrl(raw) }
+    }
+
+    fun loadHlsStreamToStage() {
+        val url = _uiState.value.hlsUrlInput.trim()
+        val check = HlsUrlValidator.validate(url)
+        _uiState.update { it.copy(hlsValidation = check) }
+        if (!check.isValid) {
+            _uiState.update { it.copy(statusBanner = check.error ?: "Enter a valid HLS (.m3u8) URL.") }
+            return
+        }
+        if (isScreenCaptureActive.value) broadcastEngine.stopScreenCapture()
+        _uiState.update { it.copy(activeSource = VideoSourceType.HLS_STREAM) }
+        broadcastEngine.setActiveSourceMode(
+            isCamera = false,
+            isImage = false,
+            isLocalOrHls = true,
+            sourceModeId = VideoSourceType.HLS_STREAM.id,
+        )
+        localVideoEngine.setBroadcastFrameCapture(true, _uiState.value.rtmpSettings.fps)
+        localVideoEngine.loadHlsStream(url, autoPlay = true)
+    }
+
+    fun applyStreamPreset(preset: StreamPreset) {
+        val updatedRtmp = _uiState.value.rtmpSettings.copy(
+            videoBitrateKbps = preset.videoBitrateKbps,
+            fps = preset.fps,
+            audioBitrateKbps = preset.audioBitrateKbps,
+            keyframeIntervalSec = preset.keyframeIntervalSec,
+        )
+        _uiState.update {
+            it.copy(
+                outputFormat = preset.format,
+                rtmpSettings = updatedRtmp,
+            )
+        }
+        appendLog(LogLevel.OK, "Applied preset '${preset.label}' (${preset.description}).")
+        viewModelScope.launch {
+            repository.saveOutputFormat(preset.format)
+            repository.saveRtmpSettings(updatedRtmp)
+        }
     }
 
     fun onScreenCaptureResult(resultCode: Int, data: Intent) {
@@ -152,7 +328,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             BroadcastForegroundService.onServiceReady = null
             broadcastEngine.startScreenCapture(resultCode, data, _uiState.value.outputFormat)
             _uiState.update { it.copy(activeSource = VideoSourceType.SCREEN_CAPTURE) }
-            broadcastEngine.setActiveSourceMode(isCamera = false, isImage = false)
+            broadcastEngine.setActiveSourceMode(
+                isCamera = false,
+                isImage = false,
+                isLocalOrHls = false,
+                sourceModeId = VideoSourceType.SCREEN_CAPTURE.id,
+            )
         }
         BroadcastForegroundService.start(
             context = ctx,
@@ -175,7 +356,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setMediaSourceUri(uriString: String) {
         broadcastEngine.setImageSourceUri(uriString)
-        broadcastEngine.setActiveSourceMode(isCamera = false, isImage = true)
+        broadcastEngine.setActiveSourceMode(
+            isCamera = false,
+            isImage = true,
+            isLocalOrHls = false,
+            sourceModeId = VideoSourceType.IMAGE_MEDIA.id,
+        )
         _uiState.update {
             it.copy(
                 mediaSourceUri = uriString,
@@ -227,7 +413,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 activeSource = VideoSourceType.FACEBOOK_EMBED,
             )
         }
-        broadcastEngine.setActiveSourceMode(isCamera = false, isImage = false)
+        broadcastEngine.setActiveSourceMode(
+            isCamera = false,
+            isImage = false,
+            isLocalOrHls = false,
+            sourceModeId = VideoSourceType.FACEBOOK_EMBED.id,
+        )
         appendLog(LogLevel.WARN, "Facebook embed loaded in sandboxed WebView (subject to X-Frame-Options/login limits).")
     }
 
@@ -466,12 +657,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         val ctx = getApplication<Application>()
         val isCamera = state.activeSource == VideoSourceType.CAMERA_BACK || state.activeSource == VideoSourceType.CAMERA_FRONT
+        val isLocalOrHls = state.activeSource == VideoSourceType.LOCAL_VIDEO || state.activeSource == VideoSourceType.HLS_STREAM
+        if (isLocalOrHls) {
+            localVideoEngine.setBroadcastFrameCapture(true, state.rtmpSettings.fps)
+            localVideoEngine.play()
+        }
         BroadcastForegroundService.start(
             context = ctx,
             isStreaming = true,
             mediaProjection = isScreenCaptureActive.value,
             camera = isCamera && state.hasCameraPermission,
-            mic = state.hasMicPermission && state.rtmpSettings.audioEnabled,
+            mic = !isLocalOrHls && state.hasMicPermission && state.rtmpSettings.audioEnabled,
         )
         broadcastEngine.startBroadcast(
             settings = state.rtmpSettings,
@@ -505,6 +701,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         BroadcastForegroundService.onStopRequested = null
+        localVideoEngine.release()
         broadcastEngine.release()
         super.onCleared()
     }

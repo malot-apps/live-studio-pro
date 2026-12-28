@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.view.TextureView
 import android.view.ViewGroup
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -115,6 +116,7 @@ fun StudioCanvasStage(
     onTransformLayer: (layerId: String, dx: Float, dy: Float, zoom: Float, rotDeg: Float) -> Unit,
     onCameraFrame: (Bitmap) -> Unit,
     onRequestCameraPermission: () -> Unit,
+    onAttachVideoTextureView: (TextureView?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(
@@ -225,6 +227,13 @@ fun StudioCanvasStage(
                         } else {
                             StandbyCanvasBackdrop("Load a valid Facebook Live URL or iframe")
                         }
+                    }
+
+                    VideoSourceType.LOCAL_VIDEO, VideoSourceType.HLS_STREAM -> {
+                        LocalOrHlsVideoSurface(
+                            onAttachTextureView = onAttachVideoTextureView,
+                            modifier = Modifier.fillMaxSize(),
+                        )
                     }
 
                     VideoSourceType.NONE -> {
@@ -740,3 +749,30 @@ private fun FacebookSafeWebView(
         }
     }
 }
+
+@Composable
+private fun LocalOrHlsVideoSurface(
+    onAttachTextureView: (TextureView?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    DisposableEffect(Unit) {
+        onDispose {
+            onAttachTextureView(null)
+        }
+    }
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                keepScreenOn = true
+                onAttachTextureView(this)
+            }
+        },
+        update = { tv -> onAttachTextureView(tv) },
+        modifier = modifier,
+    )
+}
+

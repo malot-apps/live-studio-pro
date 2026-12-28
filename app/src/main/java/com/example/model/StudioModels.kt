@@ -48,6 +48,8 @@ enum class OutputFormat(
 enum class VideoSourceType(val id: String, val label: String, val shortLabel: String) {
     NONE("none", "Standby Backdrop", "Standby"),
     SCREEN_CAPTURE("screen", "Screen / App Capture", "Screen"),
+    LOCAL_VIDEO("local_video", "Local Video (MP4)", "MP4"),
+    HLS_STREAM("hls", "M3U8 / HLS Stream", "HLS"),
     CAMERA_BACK("cam_back", "Rear Camera", "Rear Cam"),
     CAMERA_FRONT("cam_front", "Front Camera", "Front Cam"),
     IMAGE_MEDIA("image", "Local Image Source", "Media"),
@@ -57,6 +59,140 @@ enum class VideoSourceType(val id: String, val label: String, val shortLabel: St
         fun fromId(id: String?): VideoSourceType = entries.firstOrNull { it.id == id } ?: NONE
     }
 }
+
+enum class PlaybackEndMode(val id: String, val label: String, val description: String) {
+    STOP_AT_END("stop", "Stop at End", "Gracefully closes RTMP stream when video ends"),
+    LOOP("loop", "Loop", "Repeats current video continuously"),
+    NEXT_IN_PLAYLIST("next", "Next Track", "Advances playlist; stops cleanly after last item");
+
+    companion object {
+        fun fromId(id: String?): PlaybackEndMode = entries.firstOrNull { it.id == id } ?: STOP_AT_END
+    }
+}
+
+enum class StreamPreset(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val format: OutputFormat,
+    val videoBitrateKbps: Int,
+    val fps: Int,
+    val audioBitrateKbps: Int,
+    val keyframeIntervalSec: Int,
+    val description: String,
+) {
+    FB_720P30_BALANCED(
+        id = "fb_720p30_balanced",
+        label = "FB 720p30 Balanced",
+        shortLabel = "720p30",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 2500,
+        fps = 30,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "1280×720 • 30fps • 2.5 Mbps • GOP 2s",
+    ),
+    FB_720P30_HIGH(
+        id = "fb_720p30_high",
+        label = "FB 720p30 High",
+        shortLabel = "720p HQ",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 4000,
+        fps = 30,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "1280×720 • 30fps • 4.0 Mbps • GOP 2s",
+    ),
+    FB_720P60_SMOOTH(
+        id = "fb_720p60_smooth",
+        label = "FB 720p60 Smooth",
+        shortLabel = "720p60",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 4500,
+        fps = 60,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "1280×720 • 60fps • 4.5 Mbps • GOP 2s",
+    ),
+    FB_VERTICAL_30(
+        id = "fb_vertical_30",
+        label = "FB Vertical 9:16",
+        shortLabel = "9:16 Live",
+        format = OutputFormat.PORTRAIT_9_16,
+        videoBitrateKbps = 2500,
+        fps = 30,
+        audioBitrateKbps = 128,
+        keyframeIntervalSec = 2,
+        description = "720×1280 • 30fps • 2.5 Mbps • GOP 2s",
+    ),
+    FB_LOW_BW(
+        id = "fb_low_bw",
+        label = "Low Bandwidth",
+        shortLabel = "Low BW",
+        format = OutputFormat.LANDSCAPE_16_9,
+        videoBitrateKbps = 1500,
+        fps = 24,
+        audioBitrateKbps = 96,
+        keyframeIntervalSec = 2,
+        description = "1280×720 • 24fps • 1.5 Mbps • GOP 2s",
+    ),
+}
+
+@Immutable
+data class PlaylistVideoItem(
+    val id: String = UUID.randomUUID().toString(),
+    val uriString: String,
+    val title: String,
+    val durationMs: Long = 0L,
+    val width: Int = 0,
+    val height: Int = 0,
+    val rotationDeg: Int = 0,
+) {
+    val displayWidth: Int
+        get() = if (rotationDeg == 90 || rotationDeg == 270) height else width
+
+    val displayHeight: Int
+        get() = if (rotationDeg == 90 || rotationDeg == 270) width else height
+
+    val isPortrait: Boolean
+        get() = displayHeight > displayWidth && displayWidth > 0
+
+    val orientationLabel: String
+        get() = when {
+            displayWidth <= 0 || displayHeight <= 0 -> "Video"
+            displayHeight > displayWidth -> "Portrait ${displayWidth}×${displayHeight}"
+            displayWidth == displayHeight -> "Square ${displayWidth}×${displayHeight}"
+            else -> "Landscape ${displayWidth}×${displayHeight}"
+        }
+}
+
+@Immutable
+data class VideoPlaybackState(
+    val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
+    val isEnded: Boolean = false,
+    val isHlsMode: Boolean = false,
+    val activeIndex: Int = -1,
+    val currentTitle: String = "",
+    val currentPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val endMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val rotationDeg: Int = 0,
+    val decodedFrames: Long = 0L,
+    val decoderErrors: Long = 0L,
+    val lastDecoderError: String = "",
+    val statusText: String = "No video loaded",
+) {
+    val isPortrait: Boolean
+        get() {
+            val dw = if (rotationDeg == 90 || rotationDeg == 270) videoHeight else videoWidth
+            val dh = if (rotationDeg == 90 || rotationDeg == 270) videoWidth else videoHeight
+            return dh > dw && dw > 0
+        }
+}
+
 
 enum class LayerType(val id: String, val label: String) {
     TEXT("text", "Text"),
@@ -123,6 +259,7 @@ data class RtmpSettings(
     val videoBitrateKbps: Int = 2500,
     val fps: Int = 30,
     val audioBitrateKbps: Int = 128,
+    val keyframeIntervalSec: Int = 2,
     val audioEnabled: Boolean = true,
     val autoReconnect: Boolean = true,
 ) {
@@ -131,6 +268,8 @@ data class RtmpSettings(
             (serverUrl.startsWith("rtmp://", ignoreCase = true) ||
                 serverUrl.startsWith("rtmps://", ignoreCase = true)) &&
             streamKey.isNotBlank()
+
+    fun safeKeyframeIntervalSec(): Int = keyframeIntervalSec.coerceIn(1, 4)
 
     companion object {
         const val DEFAULT_FACEBOOK_RTMP_URL = "rtmps://live-api-s.facebook.com:443/rtmp/"
@@ -197,7 +336,43 @@ data class BroadcastDiagnostics(
     val lastEncoderError: String = "",
     val rtmpFailures: Long = 0L,
     val lastRtmpError: String = "",
-)
+    val decoderFrames: Long = 0L,
+    val decoderErrors: Long = 0L,
+    val lastDecoderError: String = "",
+    val activeSourceMode: String = "",
+    val playbackEndMode: String = "",
+    val keyframeIntervalSec: Int = 2,
+) {
+    /**
+     * Explains concretely why Facebook Live Producer may show no video.
+     */
+    fun diagnoseNoVideoReason(): String = when {
+        connectionStage == ConnectionStage.FAILED ->
+            "RTMP/TLS socket failed before publish. Check endpoint, port 443, and network."
+        publishStage == PublishStage.REJECTED ->
+            "Facebook rejected publish command. Verify Stream Key is active and not expired."
+        mediaStage == MediaStage.STALLED ->
+            "No video packets transmitted in >5s. Network stalled or source stopped producing frames."
+        activeSourceMode == "local_video" && decoderErrors > 0 && decoderFrames == 0L ->
+            "Local MP4 decoder failed ($lastDecoderError). Try H.264/AAC MP4."
+        activeSourceMode == "hls" && decoderErrors > 0 && decoderFrames == 0L ->
+            "HLS/M3U8 decoder failed ($lastDecoderError). Check stream reachability & DRM."
+        (activeSourceMode == "local_video" || activeSourceMode == "hls") && decoderFrames == 0L ->
+            "Video/HLS decoder has delivered 0 frames yet — press Play or check source."
+        activeSourceMode == "screen" && screenFramesCaptured == 0L ->
+            "0 MediaProjection frames captured. Confirm Screen Capture permission and move screen."
+        encodedFrames == 0L ->
+            "H.264 encoder produced 0 output frames. Check codec compatibility & buffer errors."
+        !avcSeqHeaderSent ->
+            "Waiting for H.264 SPS/PPS AVC Sequence Header before Facebook can decode."
+        keyframesSent == 0L ->
+            "AVC header sent, but 0 IDR keyframes sent yet (GOP=${keyframeIntervalSec}s)."
+        videoPacketsSent > 0L && audioPacketsSent == 0L ->
+            "Video is transmitting (${videoPacketsSent} pkts), but audio track is silent/disabled."
+        else ->
+            "Pipeline healthy: SPS/PPS + ${keyframesSent} IDR + ${videoPacketsSent} video pkts sent."
+    }
+}
 
 sealed interface BroadcastState {
     data object Idle : BroadcastState

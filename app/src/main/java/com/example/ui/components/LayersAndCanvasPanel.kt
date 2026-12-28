@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.example.model.LayerType
 import com.example.model.OutputFormat
 import com.example.model.RtmpSettings
+import com.example.model.StreamPreset
 import com.example.model.StudioLayer
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurface
@@ -430,6 +431,7 @@ fun CanvasPanel(
     onSelectFormat: (OutputFormat) -> Unit,
     onUpdateSettings: (RtmpSettings) -> Unit,
     onToggleSafeGrid: () -> Unit,
+    onApplyStreamPreset: (StreamPreset) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -530,6 +532,62 @@ fun CanvasPanel(
                         formatOption = { "${it}k" },
                         onSelect = { onUpdateSettings(rtmpSettings.copy(audioBitrateKbps = it)) },
                     )
+                    PresetRow(
+                        label = "Keyframe Interval (GOP)",
+                        options = listOf(1, 2, 3, 4),
+                        selected = rtmpSettings.safeKeyframeIntervalSec(),
+                        formatOption = { "${it}s" },
+                        onSelect = { onUpdateSettings(rtmpSettings.copy(keyframeIntervalSec = it)) },
+                    )
+                }
+            }
+        }
+
+        // Facebook-Compatible Streaming Presets
+        item {
+            Surface(
+                color = ConsoleSurfaceHigh,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, ConsoleBorder),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("FACEBOOK LIVE PRESETS", style = MaterialTheme.typography.labelMedium, color = SignalCyan)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(StreamPreset.entries, key = { it.id }) { preset ->
+                            val active = outputFormat == preset.format &&
+                                rtmpSettings.videoBitrateKbps == preset.videoBitrateKbps &&
+                                rtmpSettings.fps == preset.fps &&
+                                rtmpSettings.safeKeyframeIntervalSec() == preset.keyframeIntervalSec
+                            Surface(
+                                color = if (active) SignalCyanDim else ConsoleSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, if (active) SignalCyan else ConsoleBorder),
+                                modifier = Modifier
+                                    .heightIn(min = 56.dp)
+                                    .clickable { onApplyStreamPreset(preset) }
+                                    .testTag("stream_preset_${preset.id}"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = preset.shortLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (active) SignalCyan else StudioTextPrimary,
+                                    )
+                                    Text(
+                                        text = preset.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = StudioTextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

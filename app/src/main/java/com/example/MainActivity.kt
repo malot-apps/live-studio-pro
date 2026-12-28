@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
                 val broadcastState by studioViewModel.broadcastState.collectAsStateWithLifecycle()
                 val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
                 val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()
+                val videoPlaybackState by studioViewModel.videoPlaybackState.collectAsStateWithLifecycle()
 
                 var pendingLayerImageType by remember { mutableStateOf<LayerType?>(null) }
 
@@ -111,6 +112,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Zero-permission Android Photo Picker for Local MP4 videos / playlist
+                val localVideoPicker = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 20),
+                ) { uris ->
+                    if (uris.isNotEmpty()) {
+                        uris.forEach { uri ->
+                            runCatching {
+                                contentResolver.takePersistableUriPermission(
+                                    uri,
+                                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                                )
+                            }
+                        }
+                        studioViewModel.addLocalVideos(uris)
+                    }
+                }
+
                 val layerImagePicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia(),
                 ) { uri ->
@@ -157,6 +175,7 @@ class MainActivity : ComponentActivity() {
                     broadcastState = broadcastState,
                     screenPreviewBitmap = screenPreviewBitmap,
                     isScreenCaptureActive = isScreenCaptureActive,
+                    videoPlaybackState = videoPlaybackState,
                     viewModel = studioViewModel,
                     onRequestScreenCapture = { requestCapturePermissionsThenScreen() },
                     onRequestCameraPermission = {
@@ -169,6 +188,11 @@ class MainActivity : ComponentActivity() {
                     onPickMediaImage = {
                         mediaSourcePicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onPickLocalVideos = {
+                        localVideoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly),
                         )
                     },
                     onPickImageForLayer = { type ->

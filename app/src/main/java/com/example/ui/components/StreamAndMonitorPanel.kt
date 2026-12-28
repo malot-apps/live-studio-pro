@@ -413,7 +413,34 @@ fun StreamPanel(
                         TelemetryTile("LAST TS ms", "${diag?.lastVideoTimestampMs ?: 0}/${diag?.lastAudioTimestampMs ?: 0}", Modifier.weight(1f))
                     }
 
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        TelemetryTile("DECODED", "${diag?.decoderFrames ?: 0}", Modifier.weight(1f))
+                        TelemetryTile("DEC ERRS", "${diag?.decoderErrors ?: 0}", Modifier.weight(1f), valueColor = if ((diag?.decoderErrors ?: 0) > 0) TallyLive else StudioTextPrimary)
+                        TelemetryTile("GOP / SRC", "${diag?.keyframeIntervalSec ?: rtmpSettings.safeKeyframeIntervalSec()}s • ${diag?.activeSourceMode?.ifBlank { "—" } ?: "—"}", Modifier.weight(1f))
+                    }
+
                     if (diag != null) {
+                        Surface(
+                            color = ObsidianBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, ConsoleBorder),
+                        ) {
+                            Text(
+                                text = "Diagnosis: ${diag.diagnoseNoVideoReason()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (diag.mediaStage == MediaStage.TRANSMITTING) SignalEmerald else SignalAmber,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                        if (diag.lastDecoderError.isNotBlank()) {
+                            Text(
+                                text = "Last decoder error: ${diag.lastDecoderError}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TallyLive,
+                            )
+                        }
                         if (diag.spsSizeBytes > 0 || diag.ppsSizeBytes > 0) {
                             Text(
                                 text = "H.264 Config: SPS=${diag.spsSizeBytes}B, PPS=${diag.ppsSizeBytes}B, ${diag.avcProfileLevel} • Skipped=${diag.skippedEmptyTags}",

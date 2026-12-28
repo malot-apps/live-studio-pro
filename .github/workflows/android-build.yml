@@ -3,6 +3,7 @@ name: Android Build & Release APK
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
@@ -103,8 +104,21 @@ jobs:
           path: LiveStudioPro.apk
           if-no-files-found: error
 
+      - name: Publish versioned GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Live Studio Pro ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: LiveStudioPro.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Publish rolling "latest" GitHub Release
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -120,7 +134,7 @@ jobs:
             - **Build variant**: `${{ env.build_variant }}`
             - **Tests**: Passed (`:app:testDebugUnitTest`)
 
-            Replaces the previous `LiveStudioPro.apk` asset on every passing build to `main`.
+            Replaces the previous `LiveStudioPro.apk` asset on every passing build to `main` or `v*` tag.
           files: LiveStudioPro.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

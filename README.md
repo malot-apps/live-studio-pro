@@ -31,8 +31,8 @@ https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudi
 **Live Studio Pro** is a native Android live streaming studio built with **Kotlin**, **Jetpack Compose**, **CameraX**, **MediaProjection**, **MediaCodec (H.264 / AAC-LC)**, and a direct TCP/TLS **RTMP / RTMPS** publishing engine — **no VPS or cloud streaming relay required**.
 
 > **Audit & Verification Honesty Note:**
-> - The referenced repository (`https://github.com/malot-apps/live-studio-pro`) was not accessible from this build container, so all fixes, automated tests, and CI/CD updates were applied directly to the Android project in this workspace.
-> - Wire-level RTMP handshake, AMF0 framing, chunking, `PingRequest`→`PingResponse`, FLV/AVCC sequence headers, Annex-B→AVCC conversion, and monotonic A/V timestamps are **verified by automated unit and local TCP loopback integration tests** (`:app:testDebugUnitTest`).
+> - The referenced repository (`https://github.com/malot-apps/live-studio-pro.git`) and **`Dadu Studio.apk`** were **not accessible / not present** in this offline build container, so no binary inspection of `Dadu Studio.apk` could be performed and no remote Git push could be executed. All upgrades, modular engines, automated tests, and CI/CD updates were built cleanly inside this workspace.
+> - Wire-level RTMP handshake, AMF0 framing, chunking, `PingRequest`→`PingResponse`, FLV/AVCC sequence headers, Annex-B→AVCC conversion, monotonic A/V timestamps, HLS URL validation, playlist/Stop-at-End/Loop transitions, rotation metadata orientation, GOP clamping, Facebook presets, and no-video diagnosis are **verified by automated unit and local TCP loopback integration tests** (`:app:testDebugUnitTest`).
 > - **A live broadcast test against real Facebook Live ingest (`rtmps://live-api-s.facebook.com:443/rtmp/`) and publishing/verifying the remote GitHub release asset URL cannot be executed inside this offline container** without pushing to GitHub with signing secrets and broadcasting with a real Facebook Stream Key on an Android device.
 
 ## Root Causes Fixed for Facebook Live Publishing
@@ -52,13 +52,40 @@ https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudi
 - **Direct Phone-Based RTMP / RTMPS Broadcasting**: Raw TCP/TLS publishing directly from Android — no VPS or cloud relay.
 - **Automatic Reconnection & Connection Monitoring**: Exponential-backoff auto-retry (up to 5 attempts) for transient drops, while surfacing non-retryable auth/stream-key rejections clearly.
 - **Real Video Sources**:
+  - **Local Video (MP4) & Playlist** via zero-permission Android Photo Picker (`PickMultipleVisualMedia` `VideoOnly`), decoded with **Jetpack Media3 (`ExoPlayer`)**, supporting **portrait & landscape orientation**, **play/pause/seek/prev/next**, reorder/remove, **Stop-at-End** (graceful RTMP finish), **Loop**, and **Next Track** modes, plus real **PCM audio tapping** into the AAC-LC encoder.
+  - **M3U8 / HLS Stream** via **Jetpack Media3 (`media3-exoplayer-hls`)** with upfront URL validation, HTTPS recommendation, and live frame/audio re-encoding to RTMP.
   - **Screen / App Capture** via Android `MediaProjection` + `VirtualDisplay` + `ImageReader` (Android 14+ compliant).
   - **Front & Rear Camera** via `CameraX` with automatic orientation rotation and front-camera mirroring.
   - **Local Image Source** via zero-permission Android Photo Picker (`PickVisualMedia`).
   - **Facebook Live URL / Embed Preview** via hardened, HTTPS-allowlisted WebView (**preview only** — not fed into the RTMP encoder).
 - **Live Composition & Overlay Layers**: Zoom, pan X/Y, rotate, horizontal flip, L/T/R/B crop, and draggable/pinch-zoomable/rotatable Text, Lower Third, Watermark, Logo, and Image Overlay layers.
-- **Output Formats**: `16:9` (1280×720), `9:16` (720×1280), and `1:1` (720×720) with configurable bitrate (`1.5M`–`6M`), FPS (`24`/`30`/`60`), and AAC audio bitrate (`64k`–`192k`).
+- **Output Formats & Facebook Presets**: `16:9` (1280×720), `9:16` (720×1280), and `1:1` (720×720) with configurable bitrate (`1.5M`–`6M`), FPS (`24`/`30`/`60`), audio bitrate (`64k`–`192k`), **keyframe interval / GOP (`1s`–`4s`)**, and one-tap **Facebook Live presets** (`720p30`, `720p HQ`, `720p60`, `9:16 Live`, `Low BW`).
+- **Actionable Diagnostics**: Real-time counts for captured/decoded/queued/encoded frames, decoder/encoder/RTMP errors, AVC/AAC headers, keyframes, bytes sent, pings/acks, and a live **Diagnosis** banner explaining the exact bottleneck when Facebook receives no video.
 - **Security**: Stream keys encrypted at rest with **Android Keystore (`AES-256-GCM`)**, backups disabled (`allowBackup="false"`), and stream keys redacted from logs.
+
+## Streaming Engine Evaluation: Pedro `RootEncoder` vs. Custom RTMP Engine
+
+We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable via JitPack):
+- **Why we kept and extended our hardened direct RTMP/RTMPS engine (`RtmpClient` + `FlvMuxerHelper` + `MediaCodec`)**:
+  1. **JitPack dependency risk**: Adding JitPack introduces an external non-Google Maven dependency that is blocked or brittle in restricted CI/container builds, whereas **AndroidX Media3 (`1.11.2`)** resolves cleanly from `google()`.
+  2. **Strict state gating & diagnostics**: `RootEncoder` encapsulates its own encoder/RTMP session and does not directly expose our exact pipeline telemetry (`avcSeqHeaderSent`, `spsSizeBytes`, `ppsSizeBytes`, `acksSent`, `pingsAnswered`, `skippedEmptyTags`, `Publishing` vs. `Live` vs. `Stalled` transitions, and cumulative RTMP spec §5.4.3 `Acknowledgement` verification).
+  3. **Seamless scene compositing**: Our `FrameCompositor` blends live overlays, crops, rotations, flips, and **Media3 MP4/HLS decoded frames** uniformly across Screen Share, Camera, Image, Local MP4, and HLS without maintaining duplicate RTMP stacks.
+  4. **Verified by loopback tests**: Our custom `RtmpClient` + `FlvMuxerHelper` already passes automated local TCP loopback handshake/AMF0/chunking/keep-alive/FCUnpublish/redaction tests.
+- **When to reconsider Pedro**: If future releases require Enhanced-RTMP HEVC/H.265 publishing, SRT, or RTSP output, `RootEncoder` can be added as an optional transport module once JitPack access and end-to-end device ingest testing are enabled.
+
+## Changelog
+
+### v1.1 (Current)
+- Added **Local Video (MP4) source & playlist manager** using zero-permission `PickMultipleVisualMedia` (`VideoOnly`) and **Media3 ExoPlayer** decoding with real portrait/landscape metadata extraction (`MediaMetadataRetriever`).
+- Added **Stop-at-End**, **Loop**, and **Next Track** playback modes (Stop-at-End triggers a graceful `FCUnpublish` + `deleteStream` broadcast finish).
+- Added **M3U8 / HLS stream source** (`media3-exoplayer-hls`) with `HlsUrlValidator` and real PCM audio tapping into the AAC-LC encoder (`PcmAudioTapProcessor`).
+- Added configurable **Keyframe Interval (GOP `1s`–`4s`)** and **Facebook Live presets** (`720p30`, `720p HQ`, `720p60`, `9:16 Live`, `Low BW`).
+- Added **decoder diagnostics** (`DECODED`, `DEC ERRS`, `GOP / SRC`, `lastDecoderError`) and live `diagnoseNoVideoReason()` diagnostics card.
+- Updated GitHub Actions workflow to publish both **versioned `v*` releases** and the permanent rolling **`latest`** release.
+- Added `LocalVideoAndHlsTest.kt` covering HLS validation, playlist transitions, rotation orientation, GOP clamping, presets, and no-video diagnosis.
+
+### v1.0
+- Fixed Facebook RTMPS publishing root causes: `ImageReader` `rewind()`/padded `rowStride`, `COLOR_FormatYUV420Flexible`, Annex-B→AVCC filtering, cumulative RTMP `Acknowledgement (3)`, `SocketTimeoutException`-safe keep-alive, `PingRequest`→`PingResponse`, `FCUnpublish`, strict `Connecting`→`Publishing`→`Live` gating, AES-256-GCM key encryption, and loopback test suite.
 
 ## Honest Limitations (Facebook Embed vs. RTMP)
 

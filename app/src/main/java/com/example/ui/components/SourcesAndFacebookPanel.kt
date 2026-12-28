@@ -28,6 +28,8 @@ import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.LayersClear
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.ScreenShare
@@ -54,8 +56,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.FacebookEmbedAnalysis
 import com.example.model.FacebookInputType
+import com.example.model.PlaybackEndMode
+import com.example.model.PlaylistVideoItem
 import com.example.model.SourceTransform
+import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
+import com.example.util.HlsValidationResult
 import com.example.ui.theme.ConsoleBorder
 import com.example.ui.theme.ConsoleSurface
 import com.example.ui.theme.ConsoleSurfaceHigh
@@ -88,6 +94,22 @@ fun SourcesPanel(
     onResetTransform: () -> Unit,
     onFacebookInputChange: (String) -> Unit,
     onLoadFacebookEmbed: () -> Unit,
+    playlist: List<PlaylistVideoItem> = emptyList(),
+    videoPlaybackState: VideoPlaybackState = VideoPlaybackState(),
+    playbackEndMode: PlaybackEndMode = PlaybackEndMode.STOP_AT_END,
+    hlsUrlInput: String = "",
+    hlsValidation: HlsValidationResult = HlsValidationResult(isValid = false),
+    onPickLocalVideos: () -> Unit = {},
+    onSelectPlaylistVideo: (Int) -> Unit = {},
+    onRemovePlaylistVideo: (String) -> Unit = {},
+    onMovePlaylistVideo: (Int, Boolean) -> Unit = { _, _ -> },
+    onSetPlaybackEndMode: (PlaybackEndMode) -> Unit = {},
+    onToggleVideoPlayPause: () -> Unit = {},
+    onSeekVideoTo: (Long) -> Unit = {},
+    onPrevVideo: () -> Unit = {},
+    onNextVideo: () -> Unit = {},
+    onHlsUrlChange: (String) -> Unit = {},
+    onLoadHlsStream: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -103,7 +125,9 @@ fun SourcesPanel(
             Spacer(modifier = Modifier.height(8.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val options = listOf(
+                    Triple(VideoSourceType.LOCAL_VIDEO, Icons.Rounded.Movie, "MP4"),
                     Triple(VideoSourceType.SCREEN_CAPTURE, Icons.Rounded.ScreenShare, "Screen"),
+                    Triple(VideoSourceType.HLS_STREAM, Icons.Rounded.LiveTv, "HLS"),
                     Triple(VideoSourceType.CAMERA_BACK, Icons.Rounded.CameraRear, "Rear Cam"),
                     Triple(VideoSourceType.CAMERA_FRONT, Icons.Rounded.CameraFront, "Front Cam"),
                     Triple(VideoSourceType.IMAGE_MEDIA, Icons.Rounded.Image, "Image"),
@@ -118,6 +142,9 @@ fun SourcesPanel(
                         selected = selected,
                         onClick = {
                             when (type) {
+                                VideoSourceType.LOCAL_VIDEO -> {
+                                    if (playlist.isEmpty()) onPickLocalVideos() else onSelectSource(type)
+                                }
                                 VideoSourceType.SCREEN_CAPTURE -> {
                                     if (isScreenCaptureActive) onStopScreenCapture() else onRequestScreenCapture()
                                 }
@@ -151,6 +178,37 @@ fun SourcesPanel(
                     Text("Stop Screen Capture Session", color = TallyLive)
                 }
             }
+        }
+
+        // Local Video (MP4) & Playlist Management Card
+        item {
+            LocalVideoPlaylistCard(
+                playlist = playlist,
+                playbackState = videoPlaybackState,
+                endMode = playbackEndMode,
+                isLocalActive = activeSource == VideoSourceType.LOCAL_VIDEO,
+                onAddVideos = onPickLocalVideos,
+                onSelectVideo = onSelectPlaylistVideo,
+                onRemoveVideo = onRemovePlaylistVideo,
+                onMoveVideo = onMovePlaylistVideo,
+                onSetEndMode = onSetPlaybackEndMode,
+                onTogglePlayPause = onToggleVideoPlayPause,
+                onSeekTo = onSeekVideoTo,
+                onPrevVideo = onPrevVideo,
+                onNextVideo = onNextVideo,
+            )
+        }
+
+        // M3U8 / HLS Stream Source Card
+        item {
+            HlsStreamInputCard(
+                hlsUrl = hlsUrlInput,
+                validation = hlsValidation,
+                isHlsActive = activeSource == VideoSourceType.HLS_STREAM,
+                playbackState = videoPlaybackState,
+                onUrlChange = onHlsUrlChange,
+                onLoadHls = onLoadHlsStream,
+            )
         }
 
         // Source Transform Card (Crop, Zoom, Pan, Rotate, Flip)
