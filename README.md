@@ -30,9 +30,10 @@ https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudi
 
 **Live Studio Pro** is a native Android live streaming platform built with **Kotlin**, **Jetpack Compose**, **CameraX**, **MediaProjection**, **MediaCodec (H.264 / H.265 / AAC-LC)**, and a direct TCP/TLS **RTMP / RTMPS** publishing engine — **no VPS or cloud streaming relay required**.
 
-> **Audit & Verification Honesty Note (v2.5):**
-> - **Automated JVM & local TCP loopback tests** (`:app:testDebugUnitTest`) verify 6-tab navigation & theme tokens, `StudioAdvisor` smart hardware/network recommendations, error recovery diagnostics, searchable settings filtering, session history aggregation & DataStore JSON round-trips, resolution math (`360p`–`2160p 4K` × `16:9` / `9:16` / `1:1`), `DeviceCapabilityDetector` hardware/RAM gating, upscaling/genuine-4K authenticity checks, `FacebookVideoOnlyHelper` HTTPS allowlist / `PixelCopy` crop clamping / DRM `mediaKeys` & black-frame detection, `AdaptiveBitrateController` hysteresis, Enhanced-RTMP H.265 (`hvc1`) FLV muxing, and `RtmpClient` loopback Enhanced-RTMP negotiation — alongside all prior H.264, AMF0, keep-alive, playlist, scene, and graphics tests.
-> - **NOT validated inside this offline cloud container** (no physical Android device, GPU encoder, adb, Facebook account, or live RTMP ingest key available): real Facebook WebView video-only `PixelCopy` capture, real hardware `MediaCodec` 4K encoding stability/thermals, real H.264/H.265 RTMPS publishing to Facebook Live or custom ingest servers, and remote GitHub release publishing. Do **not** treat physical-device 4K or Facebook video-only capture as verified until you complete the checklist below on real hardware.
+> **Audit & Verification Honesty Note (v3.0):**
+> - **Automated JVM & local TCP loopback tests** (`:app:testDebugUnitTest` — **89 tests, 0 failures**) verify v3.0 additions (`AudioDspProcessor`, `AppUpdateManager` semver/SHA-256 verification, `AdManager` broadcast-safety & frequency cap guards, `StudioStrings` Bengali/English parity, `StudioAccentPreset` themes, `RemoteConfig` safe defaults, `StorageManagerHelper`) alongside all v1.0–v2.5 suites (6-tab navigation, `StudioAdvisor`, resolution/4K gating, `FacebookVideoOnlyHelper`, `AdaptiveBitrateController`, Enhanced-RTMP H.265 `hvc1` muxing, H.264/AMF0/keep-alive/playlist/scene/graphics tests).
+> - **Firestore Security Rules** (`firestore.rules`) passed **6/6 emulator tests** (`firestore.test.js` on database `ai-studio-android-livestud-1c4884ae-fb0e-4e7b-b35f-420a9881b11a`) and deployed to Firebase project `gen-lang-client-0098598904`.
+> - **NOT validated inside this offline cloud container** (no physical Android device, GPU encoder, adb, live Start.io fill, Facebook account, RTMP ingest key, or Vercel host): real Facebook WebView video-only `PixelCopy` capture, real hardware `MediaCodec` 4K encoding stability/thermals, real H.264/H.265 & multi-destination RTMPS publishing, live Start.io SDK ad fill (ships with modular adapter + test/house slots until `com.startapp:inapp-sdk` + App ID are added), real `PackageInstaller` APK in-place upgrades, and live Vercel deployment/TypeScript build of `/admin-web/`. Do **not** treat physical-device streaming, ads, or updates as verified until tested on real hardware and live accounts.
 
 ## Root Causes Fixed for Facebook Live Publishing
 
@@ -74,7 +75,30 @@ We evaluated **`com.github.pedroSG94.RootEncoder:library:2.8.2`** (latest stable
 
 ## Changelog
 
-### v2.5 (Current)
+### v3.0 (Current)
+- **Customizable Themes, Bengali (`bn`) / English (`en`) Live Localization & Polish**:
+  - Added selectable **`StudioAccentPreset`** studio accent themes alongside Dark, Light, and System modes, persisted via DataStore.
+  - Added live **Bengali / English** language switching (`StudioStrings.kt` + `res/values-bn/strings.xml`) updating navigation tabs, dashboard controls, settings, dialogs, and notifications without restarting the app.
+- **Modular Broadcast-Safe Monetization (`AdManager.kt`)**:
+  - Supports **Banner**, **Native**, and **Interstitial** placements with remote ON/OFF switches, frequency capping, and Test Mode controlled from Firestore.
+  - **Strict Live-Safety Guard**: Never displays or interrupts active broadcasts or recordings with ads.
+  - Ships with a clean `AdNetworkAdapter` (`ModularStartIoAdapter`) using test/house preview slots until `com.startapp:inapp-sdk` and a live Start.io App ID are plugged in for production builds.
+- **Automatic APK Updater (`AppUpdateManager.kt`)**:
+  - Queries the **GitHub Latest Release API**, compares `versionCode` / `versionName`, and reads optional `version.json` + `.sha256` release metadata.
+  - Presents a changelog dialog with **Optional** or **Mandatory (Force)** update handling, download progress, **SHA-256 verification**, **package ID & signing certificate checks**, and Android `FileProvider` `PackageInstaller` confirmation while preserving user settings.
+- **Audio DSP, Multi-Destination RTMP, Scene Presets & Storage Tools**:
+  - Added **`AudioDspProcessor.kt`**: high-pass filter, noise gate, voice compressor/limiter, and background music auto-ducking wired into `LiveBroadcastEngine`.
+  - Added **`MultiDestinationPublisher.kt`**: secondary RTMP fan-out destinations with stream keys encrypted via **Android Keystore (`AES-256-GCM`)** and never uploaded to Firestore.
+  - Added reusable **Scene Presets** persistence and **`StorageManagerHelper.kt`** for inspecting recordings/cache usage and cleaning temporary files.
+- **Firebase Cloud Sync, Support Center & Hardened Security**:
+  - Added Google Sign-In via **Jetpack Credential Manager** exclusively (zero anonymous or email/password auth) targeting named Firestore database `ai-studio-android-livestud-1c4884ae-fb0e-4e7b-b35f-420a9881b11a` (`gen-lang-client-0098598904`).
+  - Added remote announcements, maintenance mode screen, Developer Profile & social links sheet, anonymous install heartbeats, sanitized session/crash telemetry (zero stream keys uploaded), and in-app Support Center.
+  - Deployed zero-trust **`firestore.rules`** (default-deny, verified bootstrap admin `tonmoymirmoloy@gmail.com`, owner-isolated `/users/**`, allowlisted public non-PII `/config/*`, append-only `/admin_logs`, `<= request.time` timestamp checks), verified by **`firestore.test.js`** (6/6 passing).
+- **Web Admin Panel (`/admin-web/`)**:
+  - Added a standalone responsive **Next.js / React / Tailwind** dashboard ready for Vercel deployment with Firebase Auth (Google Sign-In) and Firestore integration: Overview KPIs, Analytics & Crash Reports, Branding & Feature Flags, Update Manager, Ads Manager, Announcements & Maintenance Mode, Developer Profile & Social Links, Support Center, RBAC Admin management, and immutable Audit Logs.
+- **Added `V3UpgradeTest.kt`**: Covers Audio DSP processing, update version/SHA-256 checks, broadcast-safe ad gating & frequency capping, Bengali/English localization strings, accent presets, remote config defaults, and storage formatting.
+
+### v2.5
 - **Professional 6-Tab Platform Architecture**: Reorganized navigation into **`Dashboard (Home)`**, **`Studio`** (with **`Audio & Format`**, **`Overlays`**, and **`Encoder`** sub-tabs), **`Sources`**, **`Scenes`**, **`Analytics (Stats)`**, and **`Settings`** — using compact `NavigationBar` on phones and `NavigationRail` + split deck on tablets (`>= 840.dp`).
 - **Dark & Light Themes (`StudioTheme.palette`)**: Added semantic **Obsidian Broadcast (Dark)**, **Daylight Control Room (Light)**, and **System** theme modes with dynamic edge-to-edge system bar style syncing.
 - **Beginner / Advanced Modes, Guided Setup & Customizable Workspace**:
@@ -209,13 +233,25 @@ export KEY_PASSWORD=your_key_password
 
 ### GitHub Actions Rolling Release (`latest`)
 `.github/workflows/android-build.yml` runs on every push to `main`:
-1. Runs `./gradlew :app:testDebugUnitTest --stacktrace` (fails fast if any unit, FLV, H.264, or RTMP loopback test fails).
-2. Decodes the stable signing keystore from repository secrets (**never committed to git**):
+1. Runs `./gradlew :app:testDebugUnitTest --stacktrace` (fails fast if any unit, FLV, H.264, Enhanced-RTMP, or v3.0 test fails).
+2. Generates a monotonically increasing `VERSION_CODE` (`300 + github.run_number`) and matching `VERSION_NAME`, passing `-PVERSION_CODE` and `-PVERSION_NAME` to Gradle.
+3. Decodes the stable signing keystore from repository secrets (**never committed to git**):
    - `KEYSTORE_BASE64`: Base64-encoded `.jks` keystore (`keyAlias = "upload"`)
    - `STORE_PASSWORD`: Keystore password
    - `KEY_PASSWORD`: Key password
-3. Builds `LiveStudioPro.apk` (signed release when secrets are configured; debug fallback with a clear warning otherwise).
-4. Uploads `LiveStudioPro.apk` as a workflow artifact and replaces the `LiveStudioPro.apk` asset on the permanent **`latest`** GitHub Release.
+4. Builds `LiveStudioPro.apk` (signed release when secrets are configured; debug fallback with a clear warning otherwise), computes `LiveStudioPro.apk.sha256`, and emits `version.json`.
+5. Uploads versioned artifacts and updates the permanent **`latest`** GitHub Release with `LiveStudioPro.apk`, `LiveStudioPro.apk.sha256`, and `version.json`.
+
+### Web Admin Panel Deployment (`/admin-web/` on Vercel)
+1. Import the repository into **Vercel** and set the **Root Directory** to `admin-web`.
+2. Copy keys from `admin-web/.env.example` into Vercel Environment Variables (public Firebase Web config only — **never** add Firebase Admin SDK service-account credentials to the frontend or APK).
+3. Ensure `NEXT_PUBLIC_FIREBASE_DATABASE_ID` matches `ai-studio-android-livestud-1c4884ae-fb0e-4e7b-b35f-420a9881b11a`.
+4. Add your Vercel production domain to **Firebase Console → Authentication → Settings → Authorized domains**.
+5. Sign in with the verified bootstrap admin account (`tonmoymirmoloy@gmail.com`) to manage branding, updates, ads, announcements, feature flags, developer profile, support tickets, and RBAC admins.
+
+### Enabling Live Start.io Ads (Optional Production Step)
+- The app ships with a modular `AdNetworkAdapter` (`AdManager.kt`) that defaults to safe test/house preview slots and never interrupts live broadcasts or recordings.
+- To serve live Start.io inventory, add `com.startapp:inapp-sdk` to `app/build.gradle.kts`, set your Start.io App ID via the Web Admin Panel (**Ads Manager**) or build secrets, and bind the Start.io SDK calls inside `ModularStartIoAdapter`.
 
 To generate `KEYSTORE_BASE64` locally without committing secrets:
 ```bash

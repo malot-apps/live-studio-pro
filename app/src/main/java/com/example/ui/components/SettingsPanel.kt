@@ -72,9 +72,19 @@ import com.example.model.RtmpSettings
 import com.example.model.ScheduleAction
 import com.example.model.ScheduledStreamState
 import com.example.model.VideoCodec
+import com.example.ads.StudioNativeAdCard
+import com.example.model.AppLanguage
+import com.example.model.AudioDspSettings
+import com.example.model.MultiDestStatus
+import com.example.model.RemoteAdsConfig
+import com.example.model.RtmpDestination
+import com.example.model.ScenePresetItem
+import com.example.model.StorageBreakdown
+import com.example.model.StudioAccentPreset
 import com.example.model.WorkspaceDensity
 import com.example.ui.theme.StudioTheme
 import com.example.util.StudioAdvisor
+import com.example.util.tr
 
 @Composable
 fun SettingsPanel(
@@ -113,6 +123,29 @@ fun SettingsPanel(
     onDeleteRecording: (String) -> Unit,
     onScheduleStream: (Int, ScheduleAction, String) -> Unit,
     onCancelSchedule: () -> Unit,
+    appLanguage: AppLanguage = AppLanguage.EN,
+    accentPreset: StudioAccentPreset = StudioAccentPreset.OBSIDIAN_CYAN,
+    audioDsp: AudioDspSettings = AudioDspSettings(),
+    multiDestinations: List<RtmpDestination> = emptyList(),
+    multiDestStatuses: List<MultiDestStatus> = emptyList(),
+    scenePresets: List<ScenePresetItem> = emptyList(),
+    storageBreakdown: StorageBreakdown = StorageBreakdown(),
+    adsConfig: RemoteAdsConfig = RemoteAdsConfig(),
+    showNativeAd: Boolean = false,
+    updateChecking: Boolean = false,
+    onSetAppLanguage: (AppLanguage) -> Unit = {},
+    onSetAccentPreset: (StudioAccentPreset) -> Unit = {},
+    onUpdateAudioDsp: (AudioDspSettings) -> Unit = {},
+    onAddMultiDest: (String, String, String, String) -> Unit = { _, _, _, _ -> },
+    onToggleMultiDest: (String, Boolean) -> Unit = { _, _ -> },
+    onDeleteMultiDest: (String) -> Unit = {},
+    onSaveScenePreset: (String) -> Unit = {},
+    onApplyScenePreset: (ScenePresetItem) -> Unit = {},
+    onDeleteScenePreset: (String) -> Unit = {},
+    onCleanCache: () -> Unit = {},
+    onCheckUpdates: () -> Unit = {},
+    onSyncRemoteConfig: () -> Unit = {},
+    onOpenSupport: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val p = StudioTheme.palette
@@ -226,6 +259,67 @@ fun SettingsPanel(
                                         style = MaterialTheme.typography.labelLarge,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (selected) p.accent else p.textPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(tr("language"), style = MaterialTheme.typography.labelSmall, color = p.textSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AppLanguage.entries.forEach { lang ->
+                            val selected = lang == appLanguage
+                            Surface(
+                                onClick = { onSetAppLanguage(lang) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) p.accentDim else p.bg,
+                                border = BorderStroke(1.dp, if (selected) p.accent else p.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("lang_chip_${lang.code}"),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = lang.nativeLabel,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) p.accent else p.textPrimary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text(tr("accent_preset"), style = MaterialTheme.typography.labelSmall, color = p.textSecondary)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        StudioAccentPreset.entries.forEach { preset ->
+                            val selected = preset == accentPreset
+                            Surface(
+                                onClick = { onSetAccentPreset(preset) },
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) p.accentDim else p.bg,
+                                border = BorderStroke(1.dp, if (selected) p.accent else p.border),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("accent_chip_${preset.id}"),
+                            ) {
+                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 4.dp)) {
+                                    Text(
+                                        text = preset.label.substringBefore(" "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (selected) p.accent else p.textPrimary,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -637,6 +731,98 @@ fun SettingsPanel(
                         }
                     }
                 }
+            }
+        }
+        // v3.0: Audio DSP & Noise Controls
+        item {
+            AudioDspControlsCard(
+                dsp = audioDsp,
+                onChange = onUpdateAudioDsp,
+            )
+        }
+
+        // v3.0: Multi-Destination RTMP Fan-out
+        item {
+            MultiDestinationRtmpCard(
+                destinations = multiDestinations,
+                statuses = multiDestStatuses,
+                onAdd = onAddMultiDest,
+                onToggle = onToggleMultiDest,
+                onDelete = onDeleteMultiDest,
+            )
+        }
+
+        // v3.0: Reusable Scene Presets
+        item {
+            ScenePresetsCard(
+                presets = scenePresets,
+                onSaveCurrentPreset = onSaveScenePreset,
+                onApplyPreset = onApplyScenePreset,
+                onDeletePreset = onDeleteScenePreset,
+            )
+        }
+
+        // v3.0: Storage Management
+        item {
+            StorageManagementCard(
+                breakdown = storageBreakdown,
+                onCleanCache = onCleanCache,
+            )
+        }
+
+        // v3.0: Updates, Remote Config & Support Center
+        item {
+            StudioCard {
+                PlatformSectionHeader(
+                    title = "UPDATES, CLOUD & SUPPORT",
+                    subtitle = "GitHub APK updates, remote sync & developer support",
+                    icon = Icons.Rounded.RocketLaunch,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onCheckUpdates,
+                        enabled = !updateChecking,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("check_updates_btn"),
+                    ) {
+                        Text(if (updateChecking) "Checking…" else tr("check_updates"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onSyncRemoteConfig,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("sync_remote_config_btn"),
+                    ) {
+                        Text(tr("remote_sync"), color = p.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                OutlinedButton(
+                    onClick = onOpenSupport,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, p.accent),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("open_support_center_btn"),
+                ) {
+                    Text(tr("support_center"), color = p.accent, style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+
+        // v3.0: Broadcast-safe Native Ad Slot (strictly suppressed when live/recording)
+        if (showNativeAd) {
+            item {
+                StudioNativeAdCard(
+                    config = adsConfig,
+                    isVisible = true,
+                )
             }
         }
     }

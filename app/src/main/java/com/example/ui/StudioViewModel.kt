@@ -17,11 +17,29 @@ import com.example.broadcast.DeviceCapabilityDetector
 import com.example.broadcast.LiveBroadcastEngine
 import com.example.broadcast.LocalVideoEngine
 import com.example.broadcast.NetworkMonitor
+import com.example.BuildConfig
+import com.example.ads.AdManager
+import com.example.data.GoogleAuthHelper
+import com.example.data.RemoteConfigRepository
 import com.example.data.StudioPreferencesRepository
+import com.example.model.ApkDownloadState
+import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
+import com.example.model.AudioDspSettings
 import com.example.model.AudioMixSettings
+import com.example.model.AuthAccountState
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
+import com.example.model.MultiDestStatus
+import com.example.model.RemoteConfigBundle
+import com.example.model.RtmpDestination
+import com.example.model.ScenePresetItem
+import com.example.model.StorageBreakdown
+import com.example.model.StudioAccentPreset
+import com.example.model.SupportTicketItem
+import com.example.model.UpdateCheckResult
+import com.example.util.AppUpdateManager
+import com.example.util.StorageManagerHelper
 import com.example.model.CaptureAudioSource
 import com.example.model.ConnectionProbeResult
 import com.example.model.DeviceEncoderCapabilities
@@ -125,11 +143,33 @@ data class StudioUiState(
     val hlsValidation: HlsValidationResult = HlsValidationResult(isValid = false),
     val scheduledState: ScheduledStreamState = ScheduledStreamState(),
     val deviceCapabilities: DeviceEncoderCapabilities = DeviceEncoderCapabilities(),
+    // v3.0 Platform State
+    val appLanguage: AppLanguage = AppLanguage.EN,
+    val accentPreset: StudioAccentPreset = StudioAccentPreset.OBSIDIAN_CYAN,
+    val audioDsp: AudioDspSettings = AudioDspSettings(),
+    val multiDestinations: List<RtmpDestination> = emptyList(),
+    val scenePresets: List<ScenePresetItem> = emptyList(),
+    val storageBreakdown: StorageBreakdown = StorageBreakdown(),
+    val remoteConfig: RemoteConfigBundle = RemoteConfigBundle(),
+    val announcementDismissed: Boolean = false,
+    val updateCheckResult: UpdateCheckResult = UpdateCheckResult.Idle,
+    val apkDownloadState: ApkDownloadState = ApkDownloadState.Idle,
+    val showUpdateDialog: Boolean = false,
+    val skippedUpdateVersionCode: Int = 0,
+    val showSupportSheet: Boolean = false,
+    val showInterstitialAd: Boolean = false,
+    val authAccount: AuthAccountState = AuthAccountState(),
+    val mySupportTickets: List<SupportTicketItem> = emptyList(),
+    val ticketBusy: Boolean = false,
+    val ticketStatusMessage: String = "",
+    val installId: String = "",
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = StudioPreferencesRepository(application)
+    private val remoteConfigRepo = RemoteConfigRepository(application)
+    val adManager = AdManager()
     private val networkMonitor = NetworkMonitor(application)
     private val logSeq = AtomicLong(1)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
@@ -147,6 +187,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val isScreenCaptureActive: StateFlow<Boolean> = broadcastEngine.isScreenCaptureActive
     val screenCaptureState: StateFlow<ScreenCaptureState> = broadcastEngine.screenCaptureState
     val facebookVideoCaptureState: StateFlow<FacebookVideoCaptureState> = broadcastEngine.facebookVideoCaptureState
+    val multiDestStatuses: StateFlow<List<MultiDestStatus>> = broadcastEngine.multiDestStatuses
     val networkHealth: StateFlow<NetworkHealth> = networkMonitor.networkHealth
     val recordingState: StateFlow<RecordingState> = broadcastEngine.recordingState
     val recordings: StateFlow<List<RecordedVideoItem>> = broadcastEngine.recordings
@@ -229,7 +270,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.reportScreenCaptureError("Foreground service blocked: $errMsg")
             _uiState.update { it.copy(statusBanner = "Capture service failed: $errMsg") }
         }
-        appendLog(LogLevel.INFO, "Live Studio Pro v2.5 Command Center initialized.")
+        appendLog(LogLevel.INFO, "Live Studio Pro v3.0 Command Center initialized.")
+        // Recompute storage breakdown whenever recordings change
+        viewModelScope.launch {
+            recordings.collect { list -> refreshStorageBreakdown(list) }
+        }
 
         viewModelScope.launch {
             networkMonitor.networkHealth.collect { health ->
@@ -329,6 +374,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 saved.rtmpSettings
             }
 
+            val ensuredInstallId = repository.ensureInstallId(saved.installId)
+            adManager.updateConfig(saved.cachedRemoteConfig.ads)
             _uiState.update {
                 it.copy(
                     rtmpSettings = effectiveRtmp,
@@ -354,6 +401,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     showTooltips = saved.showTooltips,
                     guidedSetupCompleted = saved.guidedSetupCompleted,
                     sessionHistory = saved.sessionHistory,
+                    appLanguage = saved.appLanguage,
+                    accentPreset = saved.accentPreset,
+                    audioDsp = saved.audioDsp,
+                    multiDestinations = saved.multiDestinations,
+                    scenePresets = saved.scenePresets,
+                    remoteConfig = saved.cachedRemoteConfig,
+                    skippedUpdateVersionCode = saved.skippedUpdateVersionCode,
+                    installId = ensuredInstallId,
+                    authAccount = GoogleAuthHelper.currentAccountState(),
                     isInitializing = false,
                 )
             }
@@ -361,6 +417,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             broadcastEngine.currentPipLayout = initialPip
             broadcastEngine.currentPipScale = initialPipScale
             broadcastEngine.currentAudioMix = saved.audioMix
+            broadcastEngine.currentAudioDsp = saved.audioDsp
+            broadcastEngine.currentSecondaryDestinations = saved.multiDestinations
             broadcastEngine.currentMicMuted = saved.audioMix.masterMuted
             broadcastEngine.setPlaybackEndModeLabel(saved.playbackEndMode.label)
             bgmEngine.setLoop(saved.audioMix.bgmLoop)
@@ -374,6 +432,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             if (!saved.audioMix.bgmUriString.isNullOrBlank()) {
                 bgmEngine.loadTrack(saved.audioMix.bgmUriString, autoPlay = false)
             }
+            refreshStorageBreakdown(recordings.value)
+            syncRemoteConfig(autoCheckUpdate = true)
         }
     }
 
@@ -409,7 +469,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private fun persistNewSession(record: StreamSessionRecord) {
         val next = (listOf(record) + _uiState.value.sessionHistory).take(50)
         _uiState.update { it.copy(sessionHistory = next) }
-        viewModelScope.launch { repository.saveSessionHistory(next) }
+        viewModelScope.launch {
+            repository.saveSessionHistory(next)
+            if (_uiState.value.authAccount.isSignedIn) {
+                remoteConfigRepo.uploadBroadcastSession(_uiState.value.installId, record)
+            }
+        }
     }
 
     fun selectTab(tab: StudioTab) {
@@ -424,6 +489,306 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(themeMode = mode) }
         viewModelScope.launch { repository.saveThemeMode(mode) }
         appendLog(LogLevel.INFO, "Appearance set to ${mode.label} theme.")
+    }
+
+    // ---- v3.0 Actions ----
+
+    fun setAppLanguage(language: AppLanguage) {
+        _uiState.update { it.copy(appLanguage = language) }
+        viewModelScope.launch {
+            repository.saveAppLanguage(language)
+            if (_uiState.value.authAccount.isSignedIn) {
+                remoteConfigRepo.syncUserProfile(language.code, _uiState.value.accentPreset.id)
+            }
+        }
+        appendLog(LogLevel.INFO, "Language switched to ${language.label} (${language.nativeLabel}).")
+    }
+
+    fun setAccentPreset(preset: StudioAccentPreset) {
+        _uiState.update { it.copy(accentPreset = preset) }
+        viewModelScope.launch {
+            repository.saveAccentPreset(preset)
+            if (_uiState.value.authAccount.isSignedIn) {
+                remoteConfigRepo.syncUserProfile(_uiState.value.appLanguage.code, preset.id)
+            }
+        }
+    }
+
+    fun updateAudioDsp(dsp: AudioDspSettings) {
+        _uiState.update { it.copy(audioDsp = dsp) }
+        broadcastEngine.currentAudioDsp = dsp
+        viewModelScope.launch { repository.saveAudioDsp(dsp) }
+    }
+
+    fun addMultiDestination(name: String, platform: String, serverUrl: String, streamKey: String) {
+        val item = RtmpDestination(
+            name = name.trim(),
+            platform = platform,
+            serverUrl = serverUrl.trim(),
+            streamKey = streamKey.trim(),
+            enabled = true,
+        )
+        val next = _uiState.value.multiDestinations + item
+        _uiState.update { it.copy(multiDestinations = next, statusBanner = "Added secondary RTMP: ${item.name}") }
+        broadcastEngine.currentSecondaryDestinations = next
+        viewModelScope.launch { repository.saveMultiDestinations(next) }
+        appendLog(LogLevel.OK, "Added encrypted RTMP destination: ${item.name} (${item.maskedHost}).")
+    }
+
+    fun toggleMultiDestination(id: String, enabled: Boolean) {
+        val next = _uiState.value.multiDestinations.map { if (it.id == id) it.copy(enabled = enabled) else it }
+        _uiState.update { it.copy(multiDestinations = next) }
+        broadcastEngine.currentSecondaryDestinations = next
+        viewModelScope.launch { repository.saveMultiDestinations(next) }
+    }
+
+    fun deleteMultiDestination(id: String) {
+        val next = _uiState.value.multiDestinations.filterNot { it.id == id }
+        _uiState.update { it.copy(multiDestinations = next) }
+        broadcastEngine.currentSecondaryDestinations = next
+        viewModelScope.launch { repository.saveMultiDestinations(next) }
+    }
+
+    fun saveCurrentScenesAsPreset(name: String) {
+        val scenes = _uiState.value.scenes
+        val encoded = repository.encodeScenes(scenes)
+        val preset = ScenePresetItem(
+            name = name.trim().ifBlank { "Preset ${_uiState.value.scenePresets.size + 1}" },
+            sceneCount = scenes.size,
+            scenesJson = encoded,
+        )
+        val next = listOf(preset) + _uiState.value.scenePresets
+        _uiState.update { it.copy(scenePresets = next, statusBanner = "Saved scene preset: ${preset.name}") }
+        viewModelScope.launch { repository.saveScenePresets(next) }
+    }
+
+    fun applyScenePreset(preset: ScenePresetItem) {
+        val decoded = repository.decodeScenes(preset.scenesJson, _uiState.value.layers)
+        if (decoded.isEmpty()) return
+        val first = decoded.first()
+        _uiState.update {
+            it.copy(
+                scenes = decoded,
+                activeSceneId = first.id,
+                layers = first.layers,
+                pipLayout = first.pipLayout,
+                pipScale = first.pipScale,
+                outputFormat = first.outputFormat,
+                statusBanner = "Loaded preset: ${preset.name}",
+            )
+        }
+        broadcastEngine.currentLayers = first.layers
+        broadcastEngine.currentPipLayout = first.pipLayout
+        broadcastEngine.currentPipScale = first.pipScale
+        viewModelScope.launch { repository.saveScenes(decoded, first.id) }
+    }
+
+    fun deleteScenePreset(id: String) {
+        val next = _uiState.value.scenePresets.filterNot { it.id == id }
+        _uiState.update { it.copy(scenePresets = next) }
+        viewModelScope.launch { repository.saveScenePresets(next) }
+    }
+
+    fun refreshStorageBreakdown(list: List<RecordedVideoItem> = recordings.value) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val bd = StorageManagerHelper.computeBreakdown(getApplication(), list)
+            _uiState.update { it.copy(storageBreakdown = bd) }
+        }
+    }
+
+    fun cleanSafeCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cleared = StorageManagerHelper.clearSafeCache(getApplication())
+            val bd = StorageManagerHelper.computeBreakdown(getApplication(), recordings.value)
+            _uiState.update {
+                it.copy(
+                    storageBreakdown = bd,
+                    statusBanner = "Cleared ${StorageManagerHelper.formatBytes(cleared)} temp cache.",
+                )
+            }
+        }
+    }
+
+    fun syncRemoteConfig(autoCheckUpdate: Boolean = false) {
+        viewModelScope.launch {
+            remoteConfigRepo.fetchRemoteConfigBundle().onSuccess { bundle ->
+                adManager.updateConfig(bundle.ads)
+                _uiState.update {
+                    it.copy(
+                        remoteConfig = bundle,
+                        announcementDismissed = false,
+                    )
+                }
+                repository.saveCachedRemoteConfig(bundle)
+                appendLog(LogLevel.OK, "Remote config synced (ads=${if (bundle.ads.enabled) "ON" else "OFF"}). ")
+                if (_uiState.value.authAccount.isSignedIn) {
+                    remoteConfigRepo.recordInstallationHeartbeat(
+                        installId = _uiState.value.installId,
+                        appVersionCode = BuildConfig.VERSION_CODE,
+                        appVersionName = BuildConfig.VERSION_NAME,
+                        languageCode = _uiState.value.appLanguage.code,
+                    )
+                }
+                if (autoCheckUpdate && bundle.features.autoUpdaterEnabled) {
+                    checkForAppUpdates(silentIfUpToDate = true)
+                }
+            }.onFailure {
+                if (autoCheckUpdate) {
+                    checkForAppUpdates(silentIfUpToDate = true)
+                }
+            }
+        }
+    }
+
+    fun dismissAnnouncement() {
+        _uiState.update { it.copy(announcementDismissed = true) }
+    }
+
+    fun checkForAppUpdates(silentIfUpToDate: Boolean = false) {
+        if (_uiState.value.updateCheckResult is UpdateCheckResult.Checking) return
+        _uiState.update { it.copy(updateCheckResult = UpdateCheckResult.Checking) }
+        viewModelScope.launch {
+            val res = AppUpdateManager.checkForUpdates(
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                currentVersionName = BuildConfig.VERSION_NAME,
+                remoteUpdateOverride = _uiState.value.remoteConfig.updates,
+            )
+            when (res) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val skipped = _uiState.value.skippedUpdateVersionCode == res.latestVersionCode
+                    val shouldShow = !silentIfUpToDate || res.isMandatory || !skipped
+                    _uiState.update {
+                        it.copy(
+                            updateCheckResult = res,
+                            showUpdateDialog = shouldShow,
+                            apkDownloadState = ApkDownloadState.Idle,
+                        )
+                    }
+                    appendLog(LogLevel.INFO, "Update available: v${res.latestVersionName} (${res.latestVersionCode}).")
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    _uiState.update {
+                        it.copy(
+                            updateCheckResult = res,
+                            statusBanner = if (silentIfUpToDate) it.statusBanner else "You're on the latest version (v${res.currentVersionName}).",
+                        )
+                    }
+                }
+                is UpdateCheckResult.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            updateCheckResult = res,
+                            statusBanner = if (silentIfUpToDate) it.statusBanner else res.message,
+                        )
+                    }
+                }
+                UpdateCheckResult.Idle, UpdateCheckResult.Checking -> Unit
+            }
+        }
+    }
+
+    fun startApkDownloadAndVerify() {
+        val update = _uiState.value.updateCheckResult as? UpdateCheckResult.UpdateAvailable ?: return
+        viewModelScope.launch {
+            AppUpdateManager.downloadAndVerifyApk(
+                context = getApplication(),
+                apkUrl = update.apkUrl,
+                expectedSha256 = update.expectedSha256,
+            ).collect { st ->
+                _uiState.update { it.copy(apkDownloadState = st) }
+            }
+        }
+    }
+
+    fun installDownloadedApk(filePath: String) {
+        AppUpdateManager.launchPackageInstaller(getApplication(), filePath)
+            .onFailure { err ->
+                _uiState.update { it.copy(statusBanner = err.message ?: "Installer launch failed.") }
+            }
+    }
+
+    fun skipUpdateVersion() {
+        val update = _uiState.value.updateCheckResult as? UpdateCheckResult.UpdateAvailable ?: return
+        if (update.isMandatory) return
+        _uiState.update { it.copy(showUpdateDialog = false, skippedUpdateVersionCode = update.latestVersionCode) }
+        viewModelScope.launch { repository.saveSkippedUpdateVersionCode(update.latestVersionCode) }
+    }
+
+    fun dismissUpdateDialog() {
+        val update = _uiState.value.updateCheckResult as? UpdateCheckResult.UpdateAvailable
+        if (update?.isMandatory == true) return
+        _uiState.update { it.copy(showUpdateDialog = false) }
+    }
+
+    fun maybeShowInterstitialAfterIdleEvent() {
+        val st = _uiState.value
+        if (adManager.canShowInterstitial(st.remoteConfig.ads, broadcastState.value, recordingState.value.isRecording)) {
+            adManager.markInterstitialShown()
+            _uiState.update { it.copy(showInterstitialAd = true) }
+        }
+    }
+
+    fun dismissInterstitialAd() {
+        _uiState.update { it.copy(showInterstitialAd = false) }
+    }
+
+    fun openSupportSheet() {
+        _uiState.update { it.copy(showSupportSheet = true, ticketStatusMessage = "") }
+        if (_uiState.value.authAccount.isSignedIn) {
+            viewModelScope.launch {
+                val list = remoteConfigRepo.fetchMySupportTickets()
+                _uiState.update { it.copy(mySupportTickets = list) }
+            }
+        }
+    }
+
+    fun dismissSupportSheet() {
+        _uiState.update { it.copy(showSupportSheet = false) }
+    }
+
+    fun onSignedInAccount(account: AuthAccountState) {
+        _uiState.update { it.copy(authAccount = account) }
+        if (account.isSignedIn) {
+            viewModelScope.launch {
+                remoteConfigRepo.syncUserProfile(_uiState.value.appLanguage.code, _uiState.value.accentPreset.id)
+                remoteConfigRepo.recordInstallationHeartbeat(
+                    installId = _uiState.value.installId,
+                    appVersionCode = BuildConfig.VERSION_CODE,
+                    appVersionName = BuildConfig.VERSION_NAME,
+                    languageCode = _uiState.value.appLanguage.code,
+                )
+                val list = remoteConfigRepo.fetchMySupportTickets()
+                _uiState.update { it.copy(mySupportTickets = list) }
+            }
+        }
+    }
+
+    fun submitSupportTicket(subject: String, message: String, category: String) {
+        _uiState.update { it.copy(ticketBusy = true, ticketStatusMessage = "") }
+        viewModelScope.launch {
+            remoteConfigRepo.submitSupportTicket(
+                subject = subject,
+                message = message,
+                category = category,
+                appVersion = BuildConfig.VERSION_NAME,
+            ).onSuccess {
+                val list = remoteConfigRepo.fetchMySupportTickets()
+                _uiState.update {
+                    it.copy(
+                        ticketBusy = false,
+                        mySupportTickets = list,
+                        ticketStatusMessage = "Support ticket submitted.",
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        ticketBusy = false,
+                        ticketStatusMessage = err.message ?: "Failed to submit ticket.",
+                    )
+                }
+            }
+        }
     }
 
     fun setExperienceMode(mode: ExperienceMode) {

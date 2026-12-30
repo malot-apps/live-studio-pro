@@ -1,0 +1,144 @@
+export type AdminTab =
+  | 'overview'
+  | 'analytics'
+  | 'branding'
+  | 'updates'
+  | 'ads'
+  | 'announcements'
+  | 'developer'
+  | 'support'
+  | 'admins'
+  | 'logs';
+
+export interface BrandingConfig {
+  appName: string;
+  tagline: string;
+  logoUrl: string;
+  accentTheme: string;
+}
+
+export interface UpdatesConfig {
+  latestVersionCode: number;
+  latestVersionName: string;
+  changelog: string;
+  apkUrl: string;
+  sha256: string;
+  forceUpdate: boolean;
+  minSupportedVersionCode: number;
+}
+
+export interface AdsConfig {
+  enabled: boolean;
+  bannerEnabled: boolean;
+  nativeEnabled: boolean;
+  interstitialEnabled: boolean;
+  testMode: boolean;
+  interstitialMinIntervalSec: number;
+  startIoAppId: string;
+}
+
+export interface MaintenanceConfig {
+  enabled: boolean;
+  title: string;
+  message: string;
+  eta: string;
+}
+
+export interface AnnouncementConfig {
+  enabled: boolean;
+  title: string;
+  body: string;
+  actionLabel: string;
+  actionUrl: string;
+  level: 'info' | 'update' | 'warning';
+}
+
+export interface FeatureFlagsConfig {
+  multiDestinationEnabled: boolean;
+  autoUpdaterEnabled: boolean;
+  cloudSyncEnabled: boolean;
+  audioDspEnabled: boolean;
+  bengaliEnabled: boolean;
+  supportCenterEnabled: boolean;
+}
+
+export interface DeveloperConfig {
+  name: string;
+  role: string;
+  photoUrl: string;
+  bio: string;
+  email: string;
+  phone: string;
+}
+
+export interface SocialConfig {
+  facebook: string;
+  youtube: string;
+  telegram: string;
+  whatsapp: string;
+  website: string;
+  github: string;
+}
+
+export interface InstallationRow {
+  id: string;
+  userId: string;
+  appVersionCode: number;
+  appVersionName: string;
+  deviceModel: string;
+  osVersion: string;
+  language: string;
+  lastActiveAtMs: number;
+  createdAtMs: number;
+}
+
+export interface SessionRow {
+  id: string;
+  durationSec: number;
+  resolution: string;
+  fps: number;
+  codec: string;
+  avgBitrateKbps: number;
+  droppedFrames: number;
+  status: string;
+  createdAtMs: number;
+}
+
+export interface CrashRow {
+  id: string;
+  appVersion: string;
+  deviceModel: string;
+  osVersion: string;
+  errorType: string;
+  summary: string;
+  stackTrace: string;
+  createdAtMs: number;
+}
+
+export interface TicketRow {
+  id: string;
+  userId: string;
+  subject: string;
+  message: string;
+  category: string;
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
+  adminReply: string;
+  appVersion: string;
+  createdAtMs: number;
+}
+
+export interface AdminUserRow {
+  uid: string;
+  email: string;
+  displayName: string;
+  role: 'super_admin' | 'editor' | 'support';
+}
+
+export interface AdminLogRow {
+  id: string;
+  adminEmail: string;
+  action: string;
+  target: string;
+  summary: string;
+  createdAtMs: number;
+}

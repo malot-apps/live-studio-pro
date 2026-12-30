@@ -166,6 +166,7 @@ private val StudioShapes = Shapes(
 @Composable
 fun LiveStudioProTheme(
     themeMode: AppThemeMode = AppThemeMode.DARK,
+    accentPreset: com.example.model.StudioAccentPreset = com.example.model.StudioAccentPreset.OBSIDIAN_CYAN,
     content: @Composable () -> Unit,
 ) {
     val useDark = when (themeMode) {
@@ -173,8 +174,41 @@ fun LiveStudioProTheme(
         AppThemeMode.LIGHT -> false
         AppThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val palette = if (useDark) DarkStudioPalette else LightStudioPalette
-    val colorScheme = if (useDark) StudioDarkColorScheme else StudioLightColorScheme
+    val basePalette = if (useDark) DarkStudioPalette else LightStudioPalette
+    val (accentColor, accentDimColor, onAccentColor) = when (accentPreset) {
+        com.example.model.StudioAccentPreset.OBSIDIAN_CYAN -> Triple(
+            basePalette.accent,
+            basePalette.accentDim,
+            basePalette.onAccent,
+        )
+        com.example.model.StudioAccentPreset.CRIMSON_STUDIO -> if (useDark) {
+            Triple(Color(0xFFFF5C6C), Color(0xFF42151C), Color(0xFF1A0407))
+        } else {
+            Triple(Color(0xFFC81E3A), Color(0xFFFDE8EC), Color.White)
+        }
+        com.example.model.StudioAccentPreset.EMERALD_BROADCAST -> if (useDark) {
+            Triple(Color(0xFF1FE095), Color(0xFF0C3827), Color(0xFF041A12))
+        } else {
+            Triple(Color(0xFF0A8558), Color(0xFFDFF7EE), Color.White)
+        }
+        com.example.model.StudioAccentPreset.VIOLET_DECK -> if (useDark) {
+            Triple(Color(0xFFA292FF), Color(0xFF282154), Color(0xFF0C091F))
+        } else {
+            Triple(Color(0xFF5B46D9), Color(0xFFECE9FD), Color.White)
+        }
+    }
+    val palette = basePalette.copy(
+        accent = accentColor,
+        accentDim = accentDimColor,
+        onAccent = onAccentColor,
+    )
+    val baseScheme = if (useDark) StudioDarkColorScheme else StudioLightColorScheme
+    val colorScheme = baseScheme.copy(
+        primary = accentColor,
+        onPrimary = onAccentColor,
+        primaryContainer = accentDimColor,
+        onPrimaryContainer = if (useDark) accentColor else palette.textPrimary,
+    )
 
     CompositionLocalProvider(LocalStudioPalette provides palette) {
         MaterialTheme(

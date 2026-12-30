@@ -1,0 +1,137 @@
+{
+  "databaseId": "ai-studio-android-livestud-1c4884ae-fb0e-4e7b-b35f-420a9881b11a",
+  "region": "asia-southeast1",
+  "adminBootstrapEmail": "tonmoymirmoloy@gmail.com",
+  "entities": {
+    "AppConfig": {
+      "path": "/config/{docId}",
+      "description": "Public non-PII remote configuration documents: remote, branding, updates, ads, maintenance, features, developer, social, announcements.",
+      "readAccess": "get: public; list: admin only",
+      "writeAccess": "admin only",
+      "fields": {
+        "updatedAt": "timestamp (serverTimestamp, <= request.time)",
+        "updatedBy": "string (admin uid)"
+      }
+    },
+    "AdminUser": {
+      "path": "/admins/{adminUid}",
+      "description": "Role-based access control directory for the Next.js Web Admin Panel.",
+      "readAccess": "owner or admin",
+      "writeAccess": "super_admin only",
+      "fields": {
+        "email": "string",
+        "displayName": "string",
+        "role": "super_admin | editor | support",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp"
+      }
+    },
+    "UserProfile": {
+      "path": "/users/{userId}",
+      "description": "Signed-in Google account metadata for Live Studio Pro cloud sync.",
+      "readAccess": "owner or admin",
+      "writeAccess": "owner only",
+      "fields": {
+        "displayName": "string",
+        "language": "en | bn",
+        "themeId": "string",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp"
+      }
+    },
+    "ScenePreset": {
+      "path": "/users/{userId}/presets/{presetId}",
+      "description": "Reusable cloud-backed scene presets owned by a single user.",
+      "readAccess": "owner only",
+      "writeAccess": "owner only",
+      "fields": {
+        "name": "string",
+        "payloadJson": "string (max 16000 chars, no stream keys)",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp"
+      }
+    },
+    "Installation": {
+      "path": "/installations/{installId}",
+      "description": "Anonymous installation telemetry with no PII or stream credentials.",
+      "readAccess": "owner get or admin list/get",
+      "writeAccess": "signed-in owner",
+      "fields": {
+        "userId": "string (auth.uid)",
+        "appVersionCode": "int",
+        "appVersionName": "string",
+        "deviceModel": "string",
+        "osVersion": "string",
+        "language": "en | bn",
+        "createdAt": "timestamp",
+        "lastActiveAt": "timestamp"
+      }
+    },
+    "BroadcastSession": {
+      "path": "/broadcast_sessions/{sessionId}",
+      "description": "Sanitized broadcast session statistics with zero stream keys or server secrets.",
+      "readAccess": "owner or admin",
+      "writeAccess": "signed-in owner (create only)",
+      "fields": {
+        "userId": "string (auth.uid)",
+        "installId": "string",
+        "durationSec": "int",
+        "resolution": "string",
+        "fps": "int",
+        "codec": "string",
+        "avgBitrateKbps": "int",
+        "droppedFrames": "int",
+        "status": "completed | failed | stopped",
+        "createdAt": "timestamp"
+      }
+    },
+    "CrashReport": {
+      "path": "/crash_reports/{reportId}",
+      "description": "Sanitized crash report metadata submitted by clients.",
+      "readAccess": "admin only",
+      "writeAccess": "signed-in user (create only), admin (delete)",
+      "fields": {
+        "userId": "string (auth.uid)",
+        "installId": "string",
+        "appVersion": "string",
+        "deviceModel": "string",
+        "osVersion": "string",
+        "errorType": "string",
+        "summary": "string",
+        "stackTrace": "string",
+        "createdAt": "timestamp"
+      }
+    },
+    "SupportTicket": {
+      "path": "/support_tickets/{ticketId}",
+      "description": "In-app support ticket submitted by a signed-in user and answered by admins.",
+      "readAccess": "owner or admin",
+      "writeAccess": "owner (create), admin (update/delete)",
+      "fields": {
+        "userId": "string (auth.uid)",
+        "subject": "string",
+        "message": "string",
+        "category": "bug | streaming | billing | feature | other",
+        "status": "open | in_progress | resolved | closed",
+        "adminReply": "string",
+        "appVersion": "string",
+        "createdAt": "timestamp",
+        "updatedAt": "timestamp"
+      }
+    },
+    "AdminLog": {
+      "path": "/admin_logs/{logId}",
+      "description": "Immutable audit log of admin mutations performed in the Web Admin Panel.",
+      "readAccess": "admin only",
+      "writeAccess": "admin only (create only, immutable)",
+      "fields": {
+        "adminUid": "string (auth.uid)",
+        "adminEmail": "string",
+        "action": "string",
+        "target": "string",
+        "summary": "string",
+        "createdAt": "timestamp"
+      }
+    }
+  }
+}

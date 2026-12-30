@@ -23,7 +23,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import androidx.annotation.RequiresApi
+import com.example.model.AudioDspSettings
 import com.example.model.AudioMixSettings
+import com.example.model.MultiDestStatus
+import com.example.model.RtmpDestination
+import com.example.util.AudioDspProcessor
 import com.example.model.BroadcastDiagnostics
 import com.example.model.BroadcastState
 import com.example.model.CaptureAudioSource
@@ -75,6 +79,9 @@ class LiveBroadcastEngine(
 ) {
     private val compositor = FrameCompositor(context)
     private val rtmpClient = RtmpClient { msg -> onLog(LogLevel.INFO, msg) }
+    private val multiDestPublisher = MultiDestinationPublisher(onLog)
+    private val audioDspProcessor = AudioDspProcessor(sampleRate = 44_100)
+    val multiDestStatuses: StateFlow<List<MultiDestStatus>> = multiDestPublisher.statuses
 
     private val _broadcastState = MutableStateFlow<BroadcastState>(BroadcastState.Idle)
     val broadcastState: StateFlow<BroadcastState> = _broadcastState.asStateFlow()
@@ -113,6 +120,12 @@ class LiveBroadcastEngine(
 
     @Volatile
     var currentAudioMix: AudioMixSettings = AudioMixSettings()
+
+    @Volatile
+    var currentAudioDsp: AudioDspSettings = AudioDspSettings()
+
+    @Volatile
+    var currentSecondaryDestinations: List<RtmpDestination> = emptyList()
 
     @Volatile
     var currentMicMuted: Boolean = false
@@ -1134,6 +1147,16 @@ class LiveBroadcastEngine(
                 },
             )
 
+            if (currentSecondaryDestinations.any { it.enabled && it.isValid }) {
+                multiDestPublisher.start(
+                    destinations = currentSecondaryDestinations,
+                    settings = settings,
+                    width = outW,
+                    height = outH,
+                    codec = codecChoice,
+                )
+            }
+
             val startWallMs = System.currentTimeMillis()
             val mediaOriginNano = System.nanoTime()
 
@@ -1201,6 +1224,7 @@ class LiveBroadcastEngine(
                         }
                         profileLevel = "HEVC hvc1"
                         rtmpClient.sendAvcSequenceHeader(seqHeader)
+                        multiDestPublisher.sendVideoSequenceHeader(seqHeader)
                         seqHeaderSent = true
                         curMediaStage = MediaStage.WAITING_IDR
                         onLog(
@@ -1237,6 +1261,7 @@ class LiveBroadcastEngine(
                     }
                     profileLevel = FlvMuxerHelper.describeSpsProfileLevel(sps)
                     rtmpClient.sendAvcSequenceHeader(seqHeader)
+                    multiDestPublisher.sendVideoSequenceHeader(seqHeader)
                     seqHeaderSent = true
                     curMediaStage = MediaStage.WAITING_IDR
                     onLog(
@@ -1401,6 +1426,7 @@ class LiveBroadcastEngine(
                                                 val tsMs = if (rawTsMs < lastVideoPtsMs) lastVideoPtsMs else rawTsMs
                                                 lastVideoPtsMs = tsMs
                                                 rtmpClient.sendVideoPacket(tag, tsMs, isKey)
+                                                multiDestPublisher.sendVideoPacket(tag, tsMs, isKey)
                                                 framesSent.incrementAndGet()
                                                 lastVideoPacketWallMs = System.currentTimeMillis()
                                                 stallWarned = false
@@ -1547,6 +1573,7 @@ class LiveBroadcastEngine(
             )
             return e
         } finally {
+            multiDestPublisher.stopAll()
             rtmpClient.close()
             runCatching { audioThread?.interrupt() }
             audioThread = null
@@ -1863,6 +1890,24 @@ class LiveBroadcastEngine(
                         }
 
                         val mix = currentAudioMix
+                        val dsp = currentAudioDsp
+                        if (micRead >= 2 && (dsp.noiseGateEnabled || dsp.highPassEnabled || dsp.compressorEnabled || dsp.autoDuckingEnabled)) {
+                            val sampleCount = micRead / 2
+                            val pcmShorts = ShortArray(sampleCount)
+                            for (si in 0 until sampleCount) {
+                                val lo = micBuf[si * 2].toInt() and 0xFF
+                                val hi = micBuf[si * 2 + 1].toInt()
+                                pcmShorts[si] = ((hi shl 8) or lo).toShort()
+                            }
+                            audioDspProcessor.processMicPcmInPlace(pcmShorts, sampleCount, dsp)
+                            for (si in 0 until sampleCount) {
+                                val v = pcmShorts[si].toInt()
+                                micBuf[si * 2] = (v and 0xFF).toByte()
+                                micBuf[si * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+                            }
+                        }
+                        val duckFactor = audioDspProcessor.computeMusicDuckMultiplier(dsp)
+                        val effectiveBgmVolume = mix.bgmVolume * duckFactor
                         val bgmChunk = bgmPcmQueue.poll()
                         val muted = currentMicMuted || mix.masterMuted
                         when {
@@ -1881,7 +1926,7 @@ class LiveBroadcastEngine(
                                     primaryLength = read,
                                     primaryGain = 1f,
                                     secondary = bgmChunk,
-                                    secondaryGain = mix.bgmVolume,
+                                    secondaryGain = effectiveBgmVolume,
                                     masterMuted = muted,
                                     outBuffer = mixedBuf,
                                 )
@@ -1892,7 +1937,7 @@ class LiveBroadcastEngine(
                                     primaryLength = appRead,
                                     primaryGain = mix.mediaVolume,
                                     secondary = bgmChunk,
-                                    secondaryGain = mix.bgmVolume,
+                                    secondaryGain = effectiveBgmVolume,
                                     masterMuted = muted,
                                     outBuffer = mixedBuf,
                                 )
@@ -1903,7 +1948,7 @@ class LiveBroadcastEngine(
                                     primaryLength = micRead,
                                     primaryGain = mix.micVolume,
                                     secondary = bgmChunk,
-                                    secondaryGain = mix.bgmVolume,
+                                    secondaryGain = effectiveBgmVolume,
                                     masterMuted = muted,
                                     outBuffer = mixedBuf,
                                 )
@@ -1930,7 +1975,9 @@ class LiveBroadcastEngine(
                                     val asc = fmt.getByteBuffer("csd-0")?.let { bufferToBytes(it) }
                                         ?: FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
                                     if (!headerSent) {
-                                        rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(asc))
+                                        val hdr = FlvMuxerHelper.buildAacSequenceHeader(asc)
+                                        rtmpClient.sendAacSequenceHeader(hdr)
+                                        multiDestPublisher.sendAudioSequenceHeader(hdr)
                                         headerSent = true
                                         onLog(LogLevel.OK, "AAC Sequence Header sent (${asc.size}B AudioSpecificConfig).")
                                     }
@@ -1947,19 +1994,25 @@ class LiveBroadcastEngine(
                                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                                         if (isConfig) {
                                             if (!headerSent) {
-                                                rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(aac))
+                                                val hdr = FlvMuxerHelper.buildAacSequenceHeader(aac)
+                                                rtmpClient.sendAacSequenceHeader(hdr)
+                                                multiDestPublisher.sendAudioSequenceHeader(hdr)
                                                 headerSent = true
                                                 onLog(LogLevel.OK, "AAC Sequence Header sent from CODEC_CONFIG (${aac.size}B).")
                                             }
                                         } else {
                                             if (!headerSent) {
                                                 val fallbackAsc = FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
-                                                rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc))
+                                                val hdr = FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc)
+                                                rtmpClient.sendAacSequenceHeader(hdr)
+                                                multiDestPublisher.sendAudioSequenceHeader(hdr)
                                                 headerSent = true
                                                 onLog(LogLevel.WARN, "AAC csd-0 absent; sent standard AAC-LC 44.1kHz stereo header.")
                                             }
                                             val tsMs = (info.presentationTimeUs / 1000L).toInt().coerceAtLeast(0)
-                                            rtmpClient.sendAudioPacket(FlvMuxerHelper.buildAacRawTag(aac), tsMs)
+                                            val rawTag = FlvMuxerHelper.buildAacRawTag(aac)
+                                            rtmpClient.sendAudioPacket(rawTag, tsMs)
+                                            multiDestPublisher.sendAudioPacket(rawTag, tsMs)
                                         }
                                     }
                                 }

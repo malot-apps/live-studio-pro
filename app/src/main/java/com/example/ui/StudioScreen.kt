@@ -96,15 +96,25 @@ import com.example.model.ScreenCaptureState
 import com.example.model.StudioTab
 import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
+import com.example.ads.StudioBannerAdSlot
+import com.example.ads.StudioInterstitialDialog
+import com.example.model.UpdateCheckResult
 import com.example.ui.components.AnalyticsPanel
+import com.example.ui.components.AnnouncementBannerCard
+import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.DashboardPanel
 import com.example.ui.components.GuidedSetupDialog
+import com.example.ui.components.MaintenanceBannerCard
 import com.example.ui.components.ScenesPanel
 import com.example.ui.components.SettingsPanel
 import com.example.ui.components.SourcesPanel
 import com.example.ui.components.StudioCanvasStage
 import com.example.ui.components.StudioWorkspacePanel
+import com.example.ui.components.SupportAndDeveloperSheet
 import com.example.ui.theme.StudioTheme
+import com.example.util.LocalAppLanguage
+import com.example.util.StudioStrings
+import com.example.util.tr
 import java.util.Locale
 
 @Composable
@@ -128,10 +138,50 @@ fun StudioScreen(
     onShareRecording: (String) -> Unit = {},
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
     onOpenExternalUrl: (String) -> Unit = {},
+    onSignInGoogle: () -> Unit = {},
+    onSignOutGoogle: () -> Unit = {},
 ) {
     val p = StudioTheme.palette
     // Collect video-only WebView capture state cleanly
     val facebookVideoCaptureState by viewModel.facebookVideoCaptureState.collectAsStateWithLifecycle()
+    val multiDestStatuses by viewModel.multiDestStatuses.collectAsStateWithLifecycle()
+    val showBannerAd = viewModel.adManager.canShowBanner(uiState.remoteConfig.ads, broadcastState, recordingState.isRecording)
+    val showNativeAd = viewModel.adManager.canShowNative(uiState.remoteConfig.ads, broadcastState, recordingState.isRecording)
+
+    val availableUpdate = uiState.updateCheckResult as? UpdateCheckResult.UpdateAvailable
+    if (uiState.showUpdateDialog && availableUpdate != null) {
+        AppUpdateDialog(
+            update = availableUpdate,
+            downloadState = uiState.apkDownloadState,
+            onDownloadAndVerify = viewModel::startApkDownloadAndVerify,
+            onInstallApk = viewModel::installDownloadedApk,
+            onSkipVersion = viewModel::skipUpdateVersion,
+            onDismiss = viewModel::dismissUpdateDialog,
+        )
+    }
+
+    if (uiState.showInterstitialAd && !viewModel.adManager.isBroadcastProtected(broadcastState, recordingState.isRecording)) {
+        StudioInterstitialDialog(
+            config = uiState.remoteConfig.ads,
+            onDismiss = viewModel::dismissInterstitialAd,
+        )
+    }
+
+    if (uiState.showSupportSheet) {
+        SupportAndDeveloperSheet(
+            developer = uiState.remoteConfig.developer,
+            socialLinks = uiState.remoteConfig.social,
+            accountState = uiState.authAccount,
+            tickets = uiState.mySupportTickets,
+            ticketBusy = uiState.ticketBusy,
+            ticketStatusMsg = uiState.ticketStatusMessage,
+            onSignInGoogle = onSignInGoogle,
+            onSignOutGoogle = onSignOutGoogle,
+            onOpenUrl = onOpenExternalUrl,
+            onSubmitTicket = viewModel::submitSupportTicket,
+            onDismiss = viewModel::dismissSupportSheet,
+        )
+    }
 
     if (uiState.showGuidedSetupDialog) {
         GuidedSetupDialog(
@@ -258,6 +308,25 @@ fun StudioScreen(
                         onDismissBanner = viewModel::clearStatusBanner,
                         onDismissError = { viewModel.broadcastEngine.stopBroadcast() },
                     )
+                    if (uiState.remoteConfig.maintenance.enabled) {
+                        MaintenanceBannerCard(
+                            maintenance = uiState.remoteConfig.maintenance,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (!uiState.announcementDismissed && uiState.remoteConfig.announcement.enabled) {
+                        AnnouncementBannerCard(
+                            announcement = uiState.remoteConfig.announcement,
+                            onAction = onOpenExternalUrl,
+                            onDismiss = viewModel::dismissAnnouncement,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                    }
+                    StudioBannerAdSlot(
+                        config = uiState.remoteConfig.ads,
+                        isVisible = showBannerAd,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
                     ActivePanelContent(
                         uiState = uiState,
                         broadcastState = broadcastState,
@@ -276,6 +345,8 @@ fun StudioScreen(
                         onShareRecording = onShareRecording,
                         screenCaptureState = screenCaptureState,
                         facebookVideoCaptureState = facebookVideoCaptureState,
+                        multiDestStatuses = multiDestStatuses,
+                        showNativeAd = showNativeAd,
                         onOpenExternalUrl = onOpenExternalUrl,
                         modifier = Modifier.weight(1f),
                     )
@@ -365,6 +436,26 @@ fun StudioScreen(
                         onDismissError = { viewModel.broadcastEngine.stopBroadcast() },
                     )
 
+                    if (uiState.remoteConfig.maintenance.enabled) {
+                        MaintenanceBannerCard(
+                            maintenance = uiState.remoteConfig.maintenance,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (!uiState.announcementDismissed && uiState.remoteConfig.announcement.enabled) {
+                        AnnouncementBannerCard(
+                            announcement = uiState.remoteConfig.announcement,
+                            onAction = onOpenExternalUrl,
+                            onDismiss = viewModel::dismissAnnouncement,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    StudioBannerAdSlot(
+                        config = uiState.remoteConfig.ads,
+                        isVisible = showBannerAd,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+
                     HorizontalDivider(color = p.border, thickness = 1.dp)
 
                     Box(
@@ -391,6 +482,8 @@ fun StudioScreen(
                             onShareRecording = onShareRecording,
                             screenCaptureState = screenCaptureState,
                             facebookVideoCaptureState = facebookVideoCaptureState,
+                            multiDestStatuses = multiDestStatuses,
+                            showNativeAd = showNativeAd,
                             onOpenExternalUrl = onOpenExternalUrl,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -850,6 +943,8 @@ private fun ActivePanelContent(
     onShareRecording: (String) -> Unit,
     screenCaptureState: ScreenCaptureState = ScreenCaptureState(),
     facebookVideoCaptureState: FacebookVideoCaptureState = FacebookVideoCaptureState(),
+    multiDestStatuses: List<com.example.model.MultiDestStatus> = emptyList(),
+    showNativeAd: Boolean = false,
     onOpenExternalUrl: (String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -1036,6 +1131,29 @@ private fun ActivePanelContent(
             onDeleteRecording = viewModel::deleteRecording,
             onScheduleStream = viewModel::scheduleStream,
             onCancelSchedule = viewModel::cancelSchedule,
+            appLanguage = uiState.appLanguage,
+            accentPreset = uiState.accentPreset,
+            audioDsp = uiState.audioDsp,
+            multiDestinations = uiState.multiDestinations,
+            multiDestStatuses = multiDestStatuses,
+            scenePresets = uiState.scenePresets,
+            storageBreakdown = uiState.storageBreakdown,
+            adsConfig = uiState.remoteConfig.ads,
+            showNativeAd = showNativeAd,
+            updateChecking = uiState.updateCheckResult is UpdateCheckResult.Checking,
+            onSetAppLanguage = viewModel::setAppLanguage,
+            onSetAccentPreset = viewModel::setAccentPreset,
+            onUpdateAudioDsp = viewModel::updateAudioDsp,
+            onAddMultiDest = viewModel::addMultiDestination,
+            onToggleMultiDest = viewModel::toggleMultiDestination,
+            onDeleteMultiDest = viewModel::deleteMultiDestination,
+            onSaveScenePreset = viewModel::saveCurrentScenesAsPreset,
+            onApplyScenePreset = viewModel::applyScenePreset,
+            onDeleteScenePreset = viewModel::deleteScenePreset,
+            onCleanCache = viewModel::cleanSafeCache,
+            onCheckUpdates = { viewModel.checkForAppUpdates(silentIfUpToDate = false) },
+            onSyncRemoteConfig = { viewModel.syncRemoteConfig(autoCheckUpdate = false) },
+            onOpenSupport = viewModel::openSupportSheet,
             modifier = modifier,
         )
     }
@@ -1066,7 +1184,7 @@ private fun StudioBottomBar(
                 },
                 label = {
                     Text(
-                        text = tab.shortLabel,
+                        text = StudioStrings.tabLabel(tab, LocalAppLanguage.current),
                         fontSize = 10.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         maxLines = 1,
@@ -1107,7 +1225,7 @@ private fun StudioNavRail(
                 },
                 label = {
                     Text(
-                        text = tab.shortLabel,
+                        text = StudioStrings.tabLabel(tab, LocalAppLanguage.current),
                         style = MaterialTheme.typography.labelSmall,
                         maxLines = 1,
                     )

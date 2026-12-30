@@ -35,6 +35,21 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Compute unique increasing versionCode & versionName
+        id: version
+        run: |
+          RUN_NUM="${{ github.run_number }}"
+          VERSION_CODE=$((300 + RUN_NUM))
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            RAW_TAG="${{ github.ref_name }}"
+            VERSION_NAME="${RAW_TAG#v}"
+          else
+            VERSION_NAME="3.0.${RUN_NUM}"
+          fi
+          echo "code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Computed versionCode=${VERSION_CODE}, versionName=${VERSION_NAME}"
+
       - name: Ensure debug keystore exists for unit tests and debug builds
         run: |
           if [ ! -f debug.keystore ]; then
@@ -47,8 +62,12 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Run unit, RTMP loopback, FLV, H.264, and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
+      - name: Run unit, RTMP loopback, FLV, H.264, v3.0 & Robolectric tests
+        run: |
+          ./gradlew :app:testDebugUnitTest \
+            -PVERSION_CODE=${{ steps.version.outputs.code }} \
+            -PVERSION_NAME=${{ steps.version.outputs.name }} \
+            --stacktrace
 
       - name: Configure stable release signing key (from GitHub Secrets)
         id: signing_check
@@ -73,7 +92,10 @@ jobs:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          ./gradlew :app:assembleRelease --stacktrace
+          ./gradlew :app:assembleRelease \
+            -PVERSION_CODE=${{ steps.version.outputs.code }} \
+            -PVERSION_NAME=${{ steps.version.outputs.name }} \
+            --stacktrace
           APK_PATH="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
           test -n "$APK_PATH"
           cp "$APK_PATH" "$GITHUB_WORKSPACE/LiveStudioPro.apk"
@@ -82,7 +104,10 @@ jobs:
       - name: Build Debug APK (fallback when release secrets absent)
         if: steps.signing_check.outputs.signed != 'true'
         run: |
-          ./gradlew :app:assembleDebug --stacktrace
+          ./gradlew :app:assembleDebug \
+            -PVERSION_CODE=${{ steps.version.outputs.code }} \
+            -PVERSION_NAME=${{ steps.version.outputs.name }} \
+            --stacktrace
           APK_PATH="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
           test -n "$APK_PATH"
           cp "$APK_PATH" "$GITHUB_WORKSPACE/LiveStudioPro.apk"
@@ -92,16 +117,36 @@ jobs:
         if: always()
         run: rm -f "$GITHUB_WORKSPACE/my-upload-key.jks"
 
-      - name: Verify LiveStudioPro.apk output
+      - name: Compute SHA-256 checksum & version metadata
+        id: meta
         run: |
           test -s "$GITHUB_WORKSPACE/LiveStudioPro.apk"
-          ls -lh "$GITHUB_WORKSPACE/LiveStudioPro.apk"
+          SHA256="$(sha256sum "$GITHUB_WORKSPACE/LiveStudioPro.apk" | awk '{print $1}')"
+          SIZE_BYTES="$(wc -c < "$GITHUB_WORKSPACE/LiveStudioPro.apk" | tr -d ' ')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "${SHA256}  LiveStudioPro.apk" > "$GITHUB_WORKSPACE/LiveStudioPro.apk.sha256"
+          cat > "$GITHUB_WORKSPACE/version.json" <<EOF
+          {
+            "packageId": "com.aistudio.livestudiopro.vktqzm",
+            "versionCode": ${{ steps.version.outputs.code }},
+            "versionName": "${{ steps.version.outputs.name }}",
+            "sha256": "${SHA256}",
+            "sizeBytes": ${SIZE_BYTES},
+            "apkUrl": "https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudioPro.apk",
+            "buildVariant": "${{ env.build_variant }}",
+            "commitSha": "${{ github.sha }}"
+          }
+          EOF
+          ls -lh "$GITHUB_WORKSPACE/LiveStudioPro.apk" "$GITHUB_WORKSPACE/LiveStudioPro.apk.sha256" "$GITHUB_WORKSPACE/version.json"
 
-      - name: Upload APK workflow artifact
+      - name: Upload APK & metadata artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LiveStudioPro-apk
-          path: LiveStudioPro.apk
+          path: |
+            LiveStudioPro.apk
+            LiveStudioPro.apk.sha256
+            version.json
           if-no-files-found: error
 
       - name: Publish versioned GitHub Release (on v* tags)
@@ -113,7 +158,14 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-          files: LiveStudioPro.apk
+          body: |
+            versionName: `${{ steps.version.outputs.name }}`
+            versionCode: `${{ steps.version.outputs.code }}`
+            SHA-256: `${{ steps.meta.outputs.sha256 }}`
+          files: |
+            LiveStudioPro.apk
+            LiveStudioPro.apk.sha256
+            version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -122,7 +174,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: latest
+          name: v${{ steps.version.outputs.name }}
           target_commitish: ${{ github.sha }}
           draft: false
           prerelease: false
@@ -130,11 +182,15 @@ jobs:
           body: |
             Automated rolling build of **Live Studio Pro** from `${{ github.sha }}`.
 
+            - versionName: `${{ steps.version.outputs.name }}`
+            - versionCode: `${{ steps.version.outputs.code }}`
+            - SHA-256: `${{ steps.meta.outputs.sha256 }}`
             - **Permanent download URL**: `https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudioPro.apk`
             - **Build variant**: `${{ env.build_variant }}`
             - **Tests**: Passed (`:app:testDebugUnitTest`)
-
-            Replaces the previous `LiveStudioPro.apk` asset on every passing build to `main` or `v*` tag.
-          files: LiveStudioPro.apk
+          files: |
+            LiveStudioPro.apk
+            LiveStudioPro.apk.sha256
+            version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

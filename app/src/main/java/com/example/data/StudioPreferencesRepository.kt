@@ -6,9 +6,23 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
+import com.example.model.AudioDspSettings
 import com.example.model.AudioMixSettings
+import com.example.model.DeveloperProfile
 import com.example.model.EncoderBitrateMode
+import com.example.model.RemoteAdsConfig
+import com.example.model.RemoteAnnouncement
+import com.example.model.RemoteBrandingConfig
+import com.example.model.RemoteConfigBundle
+import com.example.model.RemoteFeatureFlags
+import com.example.model.RemoteMaintenanceConfig
+import com.example.model.RemoteUpdateConfig
+import com.example.model.RtmpDestination
+import com.example.model.ScenePresetItem
+import com.example.model.SocialLinks
+import com.example.model.StudioAccentPreset
 import com.example.model.ExperienceMode
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
@@ -49,6 +63,14 @@ data class PersistedStudioConfig(
     val showTooltips: Boolean = true,
     val guidedSetupCompleted: Boolean = false,
     val sessionHistory: List<StreamSessionRecord> = emptyList(),
+    val appLanguage: AppLanguage = AppLanguage.EN,
+    val accentPreset: StudioAccentPreset = StudioAccentPreset.OBSIDIAN_CYAN,
+    val audioDsp: AudioDspSettings = AudioDspSettings(),
+    val multiDestinations: List<RtmpDestination> = emptyList(),
+    val scenePresets: List<ScenePresetItem> = emptyList(),
+    val installId: String = "",
+    val skippedUpdateVersionCode: Int = 0,
+    val cachedRemoteConfig: RemoteConfigBundle = RemoteConfigBundle(),
 )
 
 class StudioPreferencesRepository(private val context: Context) {
@@ -83,6 +105,14 @@ class StudioPreferencesRepository(private val context: Context) {
         val SHOW_TOOLTIPS = booleanPreferencesKey("show_tooltips")
         val GUIDED_SETUP_DONE = booleanPreferencesKey("guided_setup_done")
         val SESSION_HISTORY_JSON = stringPreferencesKey("session_history_json")
+        val APP_LANGUAGE = stringPreferencesKey("app_language")
+        val ACCENT_PRESET = stringPreferencesKey("accent_preset")
+        val AUDIO_DSP_JSON = stringPreferencesKey("audio_dsp_json")
+        val MULTI_DEST_JSON = stringPreferencesKey("multi_dest_json")
+        val SCENE_PRESETS_JSON = stringPreferencesKey("scene_presets_json")
+        val INSTALL_ID = stringPreferencesKey("anonymous_install_id")
+        val SKIPPED_UPDATE_CODE = intPreferencesKey("skipped_update_version_code")
+        val CACHED_REMOTE_CONFIG = stringPreferencesKey("cached_remote_config_json")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
@@ -130,6 +160,14 @@ class StudioPreferencesRepository(private val context: Context) {
         val showTooltips = prefs[Keys.SHOW_TOOLTIPS] ?: true
         val guidedSetupDone = prefs[Keys.GUIDED_SETUP_DONE] ?: false
         val sessionHistory = prefs[Keys.SESSION_HISTORY_JSON]?.let { decodeSessionHistory(it) } ?: emptyList()
+        val appLanguage = AppLanguage.fromCode(prefs[Keys.APP_LANGUAGE])
+        val accentPreset = StudioAccentPreset.fromId(prefs[Keys.ACCENT_PRESET])
+        val audioDsp = prefs[Keys.AUDIO_DSP_JSON]?.let { decodeAudioDsp(it) } ?: AudioDspSettings()
+        val multiDest = prefs[Keys.MULTI_DEST_JSON]?.let { decodeMultiDestinations(it) } ?: emptyList()
+        val scenePresets = prefs[Keys.SCENE_PRESETS_JSON]?.let { decodeScenePresets(it) } ?: emptyList()
+        val installId = prefs[Keys.INSTALL_ID].orEmpty()
+        val skippedUpdate = prefs[Keys.SKIPPED_UPDATE_CODE] ?: 0
+        val cachedRemote = prefs[Keys.CACHED_REMOTE_CONFIG]?.let { decodeRemoteConfig(it) } ?: RemoteConfigBundle()
         PersistedStudioConfig(
             rtmpSettings = rtmp,
             outputFormat = format,
@@ -147,6 +185,14 @@ class StudioPreferencesRepository(private val context: Context) {
             showTooltips = showTooltips,
             guidedSetupCompleted = guidedSetupDone,
             sessionHistory = sessionHistory,
+            appLanguage = appLanguage,
+            accentPreset = accentPreset,
+            audioDsp = audioDsp,
+            multiDestinations = multiDest,
+            scenePresets = scenePresets,
+            installId = installId,
+            skippedUpdateVersionCode = skippedUpdate,
+            cachedRemoteConfig = cachedRemote,
         )
     }
 
@@ -258,6 +304,300 @@ class StudioPreferencesRepository(private val context: Context) {
             prefs[Keys.SESSION_HISTORY_JSON] = encodeSessionHistory(sessions.take(50))
         }
     }
+
+    suspend fun saveAppLanguage(language: AppLanguage) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.APP_LANGUAGE] = language.code
+        }
+    }
+
+    suspend fun saveAccentPreset(preset: StudioAccentPreset) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.ACCENT_PRESET] = preset.id
+        }
+    }
+
+    suspend fun saveAudioDsp(dsp: AudioDspSettings) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_DSP_JSON] = encodeAudioDsp(dsp)
+        }
+    }
+
+    suspend fun saveMultiDestinations(destinations: List<RtmpDestination>) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.MULTI_DEST_JSON] = encodeMultiDestinations(destinations)
+        }
+    }
+
+    suspend fun saveScenePresets(presets: List<ScenePresetItem>) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SCENE_PRESETS_JSON] = encodeScenePresets(presets)
+        }
+    }
+
+    suspend fun ensureInstallId(existing: String): String {
+        if (existing.isNotBlank()) return existing
+        val generated = "lsp_${java.util.UUID.randomUUID().toString().replace("-", "").take(20)}"
+        context.studioDataStore.edit { prefs ->
+            if (prefs[Keys.INSTALL_ID].isNullOrBlank()) {
+                prefs[Keys.INSTALL_ID] = generated
+            }
+        }
+        return generated
+    }
+
+    suspend fun saveSkippedUpdateVersionCode(code: Int) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SKIPPED_UPDATE_CODE] = code
+        }
+    }
+
+    suspend fun saveCachedRemoteConfig(bundle: RemoteConfigBundle) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.CACHED_REMOTE_CONFIG] = encodeRemoteConfig(bundle)
+        }
+    }
+
+    internal fun encodeAudioDsp(dsp: AudioDspSettings): String = JSONObject().apply {
+        put("noiseGateEnabled", dsp.noiseGateEnabled)
+        put("noiseGateThresholdDb", dsp.noiseGateThresholdDb.toDouble())
+        put("highPassEnabled", dsp.highPassEnabled)
+        put("highPassCutoffHz", dsp.highPassCutoffHz)
+        put("compressorEnabled", dsp.compressorEnabled)
+        put("autoDuckingEnabled", dsp.autoDuckingEnabled)
+        put("duckingAmount", dsp.duckingAmount.toDouble())
+    }.toString()
+
+    internal fun decodeAudioDsp(json: String): AudioDspSettings = runCatching {
+        val o = JSONObject(json)
+        AudioDspSettings(
+            noiseGateEnabled = o.optBoolean("noiseGateEnabled", false),
+            noiseGateThresholdDb = o.optDouble("noiseGateThresholdDb", -42.0).toFloat().coerceIn(-65f, -12f),
+            highPassEnabled = o.optBoolean("highPassEnabled", true),
+            highPassCutoffHz = o.optInt("highPassCutoffHz", 100).coerceIn(60, 200),
+            compressorEnabled = o.optBoolean("compressorEnabled", true),
+            autoDuckingEnabled = o.optBoolean("autoDuckingEnabled", false),
+            duckingAmount = o.optDouble("duckingAmount", 0.55).toFloat().coerceIn(0.15f, 0.88f),
+        )
+    }.getOrDefault(AudioDspSettings())
+
+    private fun encodeMultiDestinations(list: List<RtmpDestination>): String {
+        val arr = JSONArray()
+        for (d in list) {
+            val encKey = if (d.streamKey.isNotEmpty()) SecureKeyStore.encrypt(d.streamKey) else ""
+            arr.put(
+                JSONObject().apply {
+                    put("id", d.id)
+                    put("name", d.name)
+                    put("serverUrl", d.serverUrl)
+                    put("streamKeyEnc", encKey)
+                    put("enabled", d.enabled)
+                    put("platform", d.platform)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeMultiDestinations(json: String): List<RtmpDestination> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val enc = o.optString("streamKeyEnc")
+                add(
+                    RtmpDestination(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = o.optString("name", "Destination ${i + 1}"),
+                        serverUrl = o.optString("serverUrl"),
+                        streamKey = if (enc.isNotEmpty()) SecureKeyStore.decrypt(enc) else "",
+                        enabled = o.optBoolean("enabled", true),
+                        platform = o.optString("platform", "Custom"),
+                    ),
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun encodeScenePresets(list: List<ScenePresetItem>): String {
+        val arr = JSONArray()
+        for (p in list.take(25)) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("description", p.description)
+                    put("sceneCount", p.sceneCount)
+                    put("scenesJson", p.scenesJson)
+                    put("createdAtMs", p.createdAtMs)
+                },
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun decodeScenePresets(json: String): List<ScenePresetItem> = runCatching {
+        val arr = JSONArray(json)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    ScenePresetItem(
+                        id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                        name = o.optString("name", "Preset ${i + 1}"),
+                        description = o.optString("description"),
+                        sceneCount = o.optInt("sceneCount", 0),
+                        scenesJson = o.optString("scenesJson"),
+                        createdAtMs = o.optLong("createdAtMs", 0L),
+                    ),
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    internal fun encodeRemoteConfig(b: RemoteConfigBundle): String = JSONObject().apply {
+        put("lastSyncedMs", b.lastSyncedMs)
+        put("branding", JSONObject().apply {
+            put("appName", b.branding.appName)
+            put("tagline", b.branding.tagline)
+            put("logoUrl", b.branding.logoUrl)
+            put("accentTheme", b.branding.accentTheme)
+        })
+        put("updates", JSONObject().apply {
+            put("latestVersionCode", b.updates.latestVersionCode)
+            put("latestVersionName", b.updates.latestVersionName)
+            put("changelog", b.updates.changelog)
+            put("apkUrl", b.updates.apkUrl)
+            put("sha256", b.updates.sha256)
+            put("forceUpdate", b.updates.forceUpdate)
+            put("minSupportedVersionCode", b.updates.minSupportedVersionCode)
+        })
+        put("ads", JSONObject().apply {
+            put("enabled", b.ads.enabled)
+            put("bannerEnabled", b.ads.bannerEnabled)
+            put("nativeEnabled", b.ads.nativeEnabled)
+            put("interstitialEnabled", b.ads.interstitialEnabled)
+            put("testMode", b.ads.testMode)
+            put("interstitialMinIntervalSec", b.ads.interstitialMinIntervalSec)
+            put("startIoAppId", b.ads.startIoAppId)
+        })
+        put("maintenance", JSONObject().apply {
+            put("enabled", b.maintenance.enabled)
+            put("title", b.maintenance.title)
+            put("message", b.maintenance.message)
+            put("eta", b.maintenance.eta)
+        })
+        put("features", JSONObject().apply {
+            put("multiDestinationEnabled", b.features.multiDestinationEnabled)
+            put("autoUpdaterEnabled", b.features.autoUpdaterEnabled)
+            put("cloudSyncEnabled", b.features.cloudSyncEnabled)
+            put("audioDspEnabled", b.features.audioDspEnabled)
+            put("bengaliEnabled", b.features.bengaliEnabled)
+            put("supportCenterEnabled", b.features.supportCenterEnabled)
+        })
+        put("developer", JSONObject().apply {
+            put("name", b.developer.name)
+            put("role", b.developer.role)
+            put("photoUrl", b.developer.photoUrl)
+            put("bio", b.developer.bio)
+            put("email", b.developer.email)
+            put("phone", b.developer.phone)
+        })
+        put("social", JSONObject().apply {
+            put("facebook", b.social.facebook)
+            put("youtube", b.social.youtube)
+            put("telegram", b.social.telegram)
+            put("whatsapp", b.social.whatsapp)
+            put("website", b.social.website)
+            put("github", b.social.github)
+        })
+        put("announcement", JSONObject().apply {
+            put("enabled", b.announcement.enabled)
+            put("title", b.announcement.title)
+            put("body", b.announcement.body)
+            put("actionLabel", b.announcement.actionLabel)
+            put("actionUrl", b.announcement.actionUrl)
+            put("level", b.announcement.level)
+        })
+    }.toString()
+
+    internal fun decodeRemoteConfig(json: String): RemoteConfigBundle = runCatching {
+        val o = JSONObject(json)
+        val br = o.optJSONObject("branding")
+        val up = o.optJSONObject("updates")
+        val ad = o.optJSONObject("ads")
+        val mn = o.optJSONObject("maintenance")
+        val ft = o.optJSONObject("features")
+        val dv = o.optJSONObject("developer")
+        val sc = o.optJSONObject("social")
+        val an = o.optJSONObject("announcement")
+        RemoteConfigBundle(
+            branding = RemoteBrandingConfig(
+                appName = br?.optString("appName").orEmpty().ifBlank { "Live Studio Pro" },
+                tagline = br?.optString("tagline").orEmpty().ifBlank { "Pro Mobile Broadcast Platform" },
+                logoUrl = br?.optString("logoUrl").orEmpty(),
+                accentTheme = br?.optString("accentTheme").orEmpty().ifBlank { "obsidian_cyan" },
+            ),
+            updates = RemoteUpdateConfig(
+                latestVersionCode = up?.optInt("latestVersionCode", 300) ?: 300,
+                latestVersionName = up?.optString("latestVersionName").orEmpty().ifBlank { "3.0.0" },
+                changelog = up?.optString("changelog").orEmpty(),
+                apkUrl = up?.optString("apkUrl").orEmpty().ifBlank { RemoteUpdateConfig.DEFAULT_PERMANENT_APK_URL },
+                sha256 = up?.optString("sha256").orEmpty(),
+                forceUpdate = up?.optBoolean("forceUpdate", false) ?: false,
+                minSupportedVersionCode = up?.optInt("minSupportedVersionCode", 1) ?: 1,
+            ),
+            ads = RemoteAdsConfig(
+                enabled = ad?.optBoolean("enabled", false) ?: false,
+                bannerEnabled = ad?.optBoolean("bannerEnabled", true) ?: true,
+                nativeEnabled = ad?.optBoolean("nativeEnabled", true) ?: true,
+                interstitialEnabled = ad?.optBoolean("interstitialEnabled", false) ?: false,
+                testMode = ad?.optBoolean("testMode", true) ?: true,
+                interstitialMinIntervalSec = (ad?.optInt("interstitialMinIntervalSec", 180) ?: 180).coerceIn(30, 86400),
+                startIoAppId = ad?.optString("startIoAppId").orEmpty(),
+            ),
+            maintenance = RemoteMaintenanceConfig(
+                enabled = mn?.optBoolean("enabled", false) ?: false,
+                title = mn?.optString("title").orEmpty().ifBlank { "Scheduled Maintenance" },
+                message = mn?.optString("message").orEmpty(),
+                eta = mn?.optString("eta").orEmpty(),
+            ),
+            features = RemoteFeatureFlags(
+                multiDestinationEnabled = ft?.optBoolean("multiDestinationEnabled", true) ?: true,
+                autoUpdaterEnabled = ft?.optBoolean("autoUpdaterEnabled", true) ?: true,
+                cloudSyncEnabled = ft?.optBoolean("cloudSyncEnabled", true) ?: true,
+                audioDspEnabled = ft?.optBoolean("audioDspEnabled", true) ?: true,
+                bengaliEnabled = ft?.optBoolean("bengaliEnabled", true) ?: true,
+                supportCenterEnabled = ft?.optBoolean("supportCenterEnabled", true) ?: true,
+            ),
+            developer = DeveloperProfile(
+                name = dv?.optString("name").orEmpty().ifBlank { "Malot Apps" },
+                role = dv?.optString("role").orEmpty().ifBlank { "Lead Android & Broadcast Engineer" },
+                photoUrl = dv?.optString("photoUrl").orEmpty(),
+                bio = dv?.optString("bio").orEmpty(),
+                email = dv?.optString("email").orEmpty().ifBlank { "tonmoymirmoloy@gmail.com" },
+                phone = dv?.optString("phone").orEmpty(),
+            ),
+            social = SocialLinks(
+                facebook = sc?.optString("facebook").orEmpty(),
+                youtube = sc?.optString("youtube").orEmpty(),
+                telegram = sc?.optString("telegram").orEmpty(),
+                whatsapp = sc?.optString("whatsapp").orEmpty(),
+                website = sc?.optString("website").orEmpty().ifBlank { "https://github.com/malot-apps/live-studio-pro" },
+                github = sc?.optString("github").orEmpty().ifBlank { "https://github.com/malot-apps/live-studio-pro" },
+            ),
+            announcement = RemoteAnnouncement(
+                enabled = an?.optBoolean("enabled", false) ?: false,
+                title = an?.optString("title").orEmpty(),
+                body = an?.optString("body").orEmpty(),
+                actionLabel = an?.optString("actionLabel").orEmpty(),
+                actionUrl = an?.optString("actionUrl").orEmpty(),
+                level = an?.optString("level").orEmpty().ifBlank { "info" },
+            ),
+            lastSyncedMs = o.optLong("lastSyncedMs", 0L),
+            fromCache = true,
+        )
+    }.getOrDefault(RemoteConfigBundle())
 
     internal fun encodeSessionHistory(sessions: List<StreamSessionRecord>): String {
         val arr = JSONArray()

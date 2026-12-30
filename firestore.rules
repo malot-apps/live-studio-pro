@@ -1,0 +1,336 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('email', '') == 'tonmoymirmoloy@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin()
+        || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapAdmin()
+        || (isSignedIn()
+            && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_.-]+$');
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidOptUrl(data, key, maxLen) {
+      return !(key in data)
+        || (data[key] is string && data[key].size() <= maxLen
+            && (data[key] == '' || data[key].matches('^https://.*')));
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function isAllowedConfigDoc(docId) {
+      return docId in [
+        'remote',
+        'branding',
+        'updates',
+        'ads',
+        'maintenance',
+        'features',
+        'developer',
+        'social',
+        'announcements'
+      ];
+    }
+
+    function isValidConfigWrite(docId, data) {
+      return isAllowedConfigDoc(docId)
+        && data.keys().hasAll(['updatedAt', 'updatedBy'])
+        && data.updatedBy == request.auth.uid
+        && isValidTimestamp(data.updatedAt)
+        && data.size() <= 30
+        && (docId != 'updates' || (
+              data.keys().hasOnly(['latestVersionCode', 'latestVersionName', 'changelog', 'apkUrl', 'sha256', 'forceUpdate', 'minSupportedVersionCode', 'updatedAt', 'updatedBy'])
+              && data.latestVersionCode is int && data.latestVersionCode >= 1 && data.latestVersionCode <= 10000000
+              && isValidStr(data.latestVersionName, 1, 32)
+              && isValidStr(data.changelog, 0, 4000)
+              && isValidOptUrl(data, 'apkUrl', 500)
+              && isValidOptStr(data, 'sha256', 128)
+              && data.forceUpdate is bool
+              && (!('minSupportedVersionCode' in data) || (data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 1))
+           ))
+        && (docId != 'ads' || (
+              data.keys().hasOnly(['enabled', 'bannerEnabled', 'nativeEnabled', 'interstitialEnabled', 'testMode', 'interstitialMinIntervalSec', 'startIoAppId', 'updatedAt', 'updatedBy'])
+              && data.enabled is bool
+              && data.bannerEnabled is bool
+              && data.nativeEnabled is bool
+              && data.interstitialEnabled is bool
+              && data.testMode is bool
+              && data.interstitialMinIntervalSec is int && data.interstitialMinIntervalSec >= 30 && data.interstitialMinIntervalSec <= 86400
+              && isValidOptStr(data, 'startIoAppId', 64)
+           ))
+        && (docId != 'maintenance' || (
+              data.keys().hasOnly(['enabled', 'title', 'message', 'eta', 'updatedAt', 'updatedBy'])
+              && data.enabled is bool
+              && isValidStr(data.title, 0, 120)
+              && isValidStr(data.message, 0, 1000)
+              && isValidOptStr(data, 'eta', 120)
+           ))
+        && (docId != 'branding' || (
+              data.keys().hasOnly(['appName', 'tagline', 'logoUrl', 'accentTheme', 'updatedAt', 'updatedBy'])
+              && isValidStr(data.appName, 1, 60)
+              && isValidOptStr(data, 'tagline', 160)
+              && isValidOptUrl(data, 'logoUrl', 500)
+              && isValidOptStr(data, 'accentTheme', 40)
+           ))
+        && (docId != 'developer' || (
+              data.keys().hasOnly(['name', 'role', 'photoUrl', 'bio', 'email', 'phone', 'updatedAt', 'updatedBy'])
+              && isValidStr(data.name, 1, 100)
+              && isValidOptStr(data, 'role', 100)
+              && isValidOptUrl(data, 'photoUrl', 500)
+              && isValidOptStr(data, 'bio', 1200)
+              && isValidOptStr(data, 'email', 160)
+              && isValidOptStr(data, 'phone', 40)
+           ))
+        && (docId != 'social' || (
+              data.keys().hasOnly(['facebook', 'youtube', 'telegram', 'whatsapp', 'website', 'github', 'updatedAt', 'updatedBy'])
+              && isValidOptUrl(data, 'facebook', 300)
+              && isValidOptUrl(data, 'youtube', 300)
+              && isValidOptUrl(data, 'telegram', 300)
+              && isValidOptUrl(data, 'whatsapp', 300)
+              && isValidOptUrl(data, 'website', 300)
+              && isValidOptUrl(data, 'github', 300)
+           ))
+        && (docId != 'announcements' || (
+              data.keys().hasOnly(['enabled', 'title', 'body', 'actionLabel', 'actionUrl', 'level', 'updatedAt', 'updatedBy'])
+              && data.enabled is bool
+              && isValidStr(data.title, 0, 140)
+              && isValidStr(data.body, 0, 1000)
+              && isValidOptStr(data, 'actionLabel', 60)
+              && isValidOptUrl(data, 'actionUrl', 400)
+              && (!('level' in data) || data.level in ['info', 'update', 'warning'])
+           ));
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasOnly(['email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && isValidStr(data.email, 3, 180)
+        && isValidStr(data.displayName, 1, 100)
+        && data.role in ['super_admin', 'editor', 'support']
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasOnly(['displayName', 'language', 'themeId', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['displayName', 'language', 'themeId', 'createdAt', 'updatedAt'])
+        && isValidStr(data.displayName, 1, 80)
+        && data.language in ['en', 'bn']
+        && isValidStr(data.themeId, 1, 40)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidPreset(data) {
+      return data.keys().hasOnly(['name', 'payloadJson', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['name', 'payloadJson', 'createdAt', 'updatedAt'])
+        && isValidStr(data.name, 1, 80)
+        && isValidStr(data.payloadJson, 2, 16000)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidInstallation(data) {
+      return data.keys().hasOnly(['userId', 'appVersionCode', 'appVersionName', 'deviceModel', 'osVersion', 'language', 'createdAt', 'lastActiveAt'])
+        && data.keys().hasAll(['userId', 'appVersionCode', 'appVersionName', 'deviceModel', 'osVersion', 'language', 'createdAt', 'lastActiveAt'])
+        && data.userId == request.auth.uid
+        && data.appVersionCode is int && data.appVersionCode >= 1 && data.appVersionCode <= 10000000
+        && isValidStr(data.appVersionName, 1, 32)
+        && isValidStr(data.deviceModel, 1, 120)
+        && isValidStr(data.osVersion, 1, 40)
+        && data.language in ['en', 'bn']
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.lastActiveAt);
+    }
+
+    function isValidSession(data) {
+      return data.keys().hasOnly(['userId', 'installId', 'durationSec', 'resolution', 'fps', 'codec', 'avgBitrateKbps', 'droppedFrames', 'status', 'createdAt'])
+        && data.keys().hasAll(['userId', 'installId', 'durationSec', 'resolution', 'fps', 'codec', 'avgBitrateKbps', 'droppedFrames', 'status', 'createdAt'])
+        && data.userId == request.auth.uid
+        && isValidId(data.installId)
+        && data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 604800
+        && isValidStr(data.resolution, 2, 24)
+        && data.fps is int && data.fps >= 1 && data.fps <= 120
+        && isValidStr(data.codec, 2, 24)
+        && data.avgBitrateKbps is int && data.avgBitrateKbps >= 0 && data.avgBitrateKbps <= 100000
+        && data.droppedFrames is int && data.droppedFrames >= 0 && data.droppedFrames <= 10000000
+        && data.status in ['completed', 'failed', 'stopped']
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidCrash(data) {
+      return data.keys().hasOnly(['userId', 'installId', 'appVersion', 'deviceModel', 'osVersion', 'errorType', 'summary', 'stackTrace', 'createdAt'])
+        && data.keys().hasAll(['userId', 'installId', 'appVersion', 'deviceModel', 'osVersion', 'errorType', 'summary', 'stackTrace', 'createdAt'])
+        && data.userId == request.auth.uid
+        && isValidId(data.installId)
+        && isValidStr(data.appVersion, 1, 32)
+        && isValidStr(data.deviceModel, 1, 120)
+        && isValidStr(data.osVersion, 1, 40)
+        && isValidStr(data.errorType, 1, 120)
+        && isValidStr(data.summary, 1, 500)
+        && isValidStr(data.stackTrace, 0, 8000)
+        && isValidTimestamp(data.createdAt);
+    }
+
+    function isValidNewTicket(data) {
+      return data.keys().hasOnly(['userId', 'subject', 'message', 'category', 'status', 'adminReply', 'appVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasAll(['userId', 'subject', 'message', 'category', 'status', 'adminReply', 'appVersion', 'createdAt', 'updatedAt'])
+        && data.userId == request.auth.uid
+        && isValidStr(data.subject, 3, 140)
+        && isValidStr(data.message, 5, 2500)
+        && data.category in ['bug', 'streaming', 'billing', 'feature', 'other']
+        && data.status == 'open'
+        && data.adminReply == ''
+        && isValidStr(data.appVersion, 1, 32)
+        && isValidTimestamp(data.createdAt)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminTicketUpdate(data, oldData) {
+      return data.diff(oldData).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt'])
+        && data.status in ['open', 'in_progress', 'resolved', 'closed']
+        && isValidStr(data.adminReply, 0, 2500)
+        && isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidAdminLog(data) {
+      return data.keys().hasOnly(['adminUid', 'adminEmail', 'action', 'target', 'summary', 'createdAt'])
+        && data.keys().hasAll(['adminUid', 'adminEmail', 'action', 'target', 'summary', 'createdAt'])
+        && data.adminUid == request.auth.uid
+        && isValidStr(data.adminEmail, 3, 180)
+        && isValidStr(data.action, 2, 60)
+        && isValidStr(data.target, 1, 160)
+        && isValidStr(data.summary, 1, 500)
+        && isValidTimestamp(data.createdAt);
+    }
+
+    // Public non-PII remote config docs (no list for non-admins)
+    match /config/{docId} {
+      allow get: if isAllowedConfigDoc(docId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidConfigWrite(docId, incoming());
+      allow delete: if isSuperAdmin() && isAllowedConfigDoc(docId);
+    }
+
+    // Role-based access control table
+    match /admins/{adminUid} {
+      allow get: if isOwner(adminUid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSuperAdmin() && isValidId(adminUid) && isValidAdmin(incoming());
+      allow update: if isSuperAdmin()
+        && isValidAdmin(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSuperAdmin() && adminUid != request.auth.uid;
+    }
+
+    // Owner-isolated user profiles and cloud presets
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming());
+      allow update: if isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isOwner(userId) || isSuperAdmin();
+
+      match /presets/{presetId} {
+        allow get, list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(presetId) && isValidPreset(incoming());
+        allow update: if isOwner(userId)
+          && isValidPreset(incoming())
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Anonymous installation heartbeat (no PII, no stream keys)
+    match /installations/{installId} {
+      allow get: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(installId) && isValidInstallation(incoming());
+      allow update: if isSignedIn()
+        && existing().userId == request.auth.uid
+        && isValidInstallation(incoming())
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin();
+    }
+
+    // Sanitized broadcast session stats
+    match /broadcast_sessions/{sessionId} {
+      allow get: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(sessionId) && isValidSession(incoming());
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+
+    // Sanitized crash reports
+    match /crash_reports/{reportId} {
+      allow create: if isSignedIn() && isValidId(reportId) && isValidCrash(incoming());
+      allow get, list, delete: if isAdmin();
+      allow update: if false;
+    }
+
+    // In-app support tickets
+    match /support_tickets/{ticketId} {
+      allow get: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(ticketId) && isValidNewTicket(incoming());
+      allow update: if isAdmin() && isValidAdminTicketUpdate(incoming(), existing());
+      allow delete: if isAdmin();
+    }
+
+    // Immutable admin audit logs
+    match /admin_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(logId) && isValidAdminLog(incoming());
+      allow update, delete: if false;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -1,0 +1,435 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  Activity,
+  Bell,
+  Download,
+  LayoutDashboard,
+  LogOut,
+  Palette,
+  Radio,
+  ScrollText,
+  Shield,
+  Headphones,
+  TrendingUp,
+  UserCircle,
+  AlertTriangle,
+} from 'lucide-react';
+import {
+  ADMIN_BOOTSTRAP_EMAIL,
+  auth,
+  db,
+  googleProvider,
+  isFirebaseConfigured,
+} from '@/lib/firebase';
+import type {
+  AdminLogRow,
+  AdminTab,
+  AdminUserRow,
+  AdsConfig,
+  AnnouncementConfig,
+  BrandingConfig,
+  CrashRow,
+  DeveloperConfig,
+  FeatureFlagsConfig,
+  InstallationRow,
+  MaintenanceConfig,
+  SessionRow,
+  SocialConfig,
+  TicketRow,
+  UpdatesConfig,
+} from '@/lib/types';
+import {
+  AdsForm,
+  AnnouncementsAndMaintenanceForm,
+  BrandingAndFlagsForm,
+  DeveloperAndSocialForm,
+  UpdatesForm,
+} from '@/components/ConfigForms';
+import {
+  AdminsRbacTab,
+  AnalyticsAndCrashesTab,
+  AuditLogsTab,
+  OverviewTab,
+  SupportCenterTab,
+} from '@/components/OperationsTabs';
+
+const NAV_ITEMS: { id: AdminTab; label: string; icon: React.FC<{ className?: string }> }[] = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'analytics', label: 'Analytics & Crashes', icon: TrendingUp },
+  { id: 'branding', label: 'Branding & Flags', icon: Palette },
+  { id: 'updates', label: 'Update Manager', icon: Download },
+  { id: 'ads', label: 'Ads Manager', icon: Activity },
+  { id: 'announcements', label: 'Alerts & Maintenance', icon: Bell },
+  { id: 'developer', label: 'Developer & Social', icon: UserCircle },
+  { id: 'support', label: 'Support Center', icon: Headphones },
+  { id: 'admins', label: 'RBAC Admins', icon: Shield },
+  { id: 'logs', label: 'Activity Logs', icon: ScrollText },
+];
+
+export default function AdminDashboardPage() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [tab, setTab] = useState<AdminTab>('overview');
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState('');
+
+  const [branding, setBranding] = useState<BrandingConfig>({ appName: 'Live Studio Pro', tagline: 'Pro Mobile Broadcast Platform', logoUrl: '', accentTheme: 'obsidian_cyan' });
+  const [features, setFeatures] = useState<FeatureFlagsConfig>({ multiDestinationEnabled: true, autoUpdaterEnabled: true, cloudSyncEnabled: true, audioDspEnabled: true, bengaliEnabled: true, supportCenterEnabled: true });
+  const [updates, setUpdates] = useState<UpdatesConfig>({ latestVersionCode: 300, latestVersionName: '3.0.0', changelog: '', apkUrl: 'https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudioPro.apk', sha256: '', forceUpdate: false, minSupportedVersionCode: 1 });
+  const [ads, setAds] = useState<AdsConfig>({ enabled: false, bannerEnabled: true, nativeEnabled: true, interstitialEnabled: false, testMode: true, interstitialMinIntervalSec: 180, startIoAppId: '' });
+  const [maintenance, setMaintenance] = useState<MaintenanceConfig>({ enabled: false, title: 'Scheduled Maintenance', message: '', eta: '' });
+  const [announcement, setAnnouncement] = useState<AnnouncementConfig>({ enabled: false, title: '', body: '', actionLabel: '', actionUrl: '', level: 'info' });
+  const [developer, setDeveloper] = useState<DeveloperConfig>({ name: 'Malot Apps', role: 'Lead Engineer', photoUrl: '', bio: '', email: ADMIN_BOOTSTRAP_EMAIL, phone: '' });
+  const [social, setSocial] = useState<SocialConfig>({ facebook: '', youtube: '', telegram: '', whatsapp: '', website: 'https://github.com/malot-apps/live-studio-pro', github: 'https://github.com/malot-apps/live-studio-pro' });
+
+  const [installations, setInstallations] = useState<InstallationRow[]>([]);
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [crashes, setCrashes] = useState<CrashRow[]>([]);
+  const [tickets, setTickets] = useState<TicketRow[]>([]);
+  const [admins, setAdmins] = useState<AdminUserRow[]>([]);
+  const [logs, setLogs] = useState<AdminLogRow[]>([]);
+
+  useEffect(() => {
+    if (!auth) {
+      setAuthLoading(false);
+      return;
+    }
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthLoading(false);
+    });
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    if (!db || !user) return;
+    try {
+      const readDoc = async <T,>(id: string, fallback: T): Promise<T> => {
+        const snap = await getDoc(doc(db!, 'config', id));
+        return snap.exists() ? ({ ...fallback, ...snap.data() } as T) : fallback;
+      };
+      setBranding(await readDoc('branding', branding));
+      setFeatures(await readDoc('features', features));
+      setUpdates(await readDoc('updates', updates));
+      setAds(await readDoc('ads', ads));
+      setMaintenance(await readDoc('maintenance', maintenance));
+      setAnnouncement(await readDoc('announcements', announcement));
+      setDeveloper(await readDoc('developer', developer));
+      setSocial(await readDoc('social', social));
+
+      const instSnap = await getDocs(query(collection(db, 'installations'), limit(200)));
+      setInstallations(
+        instSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            userId: x.userId || '',
+            appVersionCode: x.appVersionCode || 0,
+            appVersionName: x.appVersionName || '',
+            deviceModel: x.deviceModel || 'Unknown',
+            osVersion: x.osVersion || '',
+            language: x.language || 'en',
+            lastActiveAtMs: x.lastActiveAt?.toMillis?.() || 0,
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const sessSnap = await getDocs(query(collection(db, 'broadcast_sessions'), orderBy('createdAt', 'desc'), limit(100)));
+      setSessions(
+        sessSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            durationSec: x.durationSec || 0,
+            resolution: x.resolution || '',
+            fps: x.fps || 30,
+            codec: x.codec || 'H.264',
+            avgBitrateKbps: x.avgBitrateKbps || 0,
+            droppedFrames: x.droppedFrames || 0,
+            status: x.status || 'completed',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const crashSnap = await getDocs(query(collection(db, 'crash_reports'), orderBy('createdAt', 'desc'), limit(100)));
+      setCrashes(
+        crashSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            appVersion: x.appVersion || '',
+            deviceModel: x.deviceModel || '',
+            osVersion: x.osVersion || '',
+            errorType: x.errorType || 'Exception',
+            summary: x.summary || '',
+            stackTrace: x.stackTrace || '',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const tickSnap = await getDocs(query(collection(db, 'support_tickets'), orderBy('createdAt', 'desc'), limit(100)));
+      setTickets(
+        tickSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            userId: x.userId || '',
+            subject: x.subject || '',
+            message: x.message || '',
+            category: x.category || 'other',
+            status: x.status || 'open',
+            adminReply: x.adminReply || '',
+            appVersion: x.appVersion || '',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const adminSnap = await getDocs(collection(db, 'admins'));
+      setAdmins(adminSnap.docs.map((d) => ({ uid: d.id, ...(d.data() as Omit<AdminUserRow, 'uid'>) })));
+
+      const logSnap = await getDocs(query(collection(db, 'admin_logs'), orderBy('createdAt', 'desc'), limit(100)));
+      setLogs(
+        logSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            adminEmail: x.adminEmail || '',
+            action: x.action || '',
+            target: x.target || '',
+            summary: x.summary || '',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+    } catch (e) {
+      setStatusMsg(`Permission or fetch notice: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user]);
+
+  useEffect(() => {
+    if (user) loadAll();
+  }, [user, loadAll]);
+
+  async function writeConfig(docId: string, data: Record<string, unknown>, summary: string) {
+    if (!db || !user) return;
+    setSaving(true);
+    setStatusMsg('');
+    try {
+      await setDoc(doc(db, 'config', docId), {
+        ...data,
+        updatedBy: user.uid,
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(doc(db, 'admin_logs', `log_${Date.now()}`), {
+        adminUid: user.uid,
+        adminEmail: user.email || ADMIN_BOOTSTRAP_EMAIL,
+        action: `update_${docId}`,
+        target: `config/${docId}`,
+        summary,
+        createdAt: serverTimestamp(),
+      });
+      setStatusMsg(`Saved ${docId} configuration.`);
+      await loadAll();
+    } catch (e) {
+      setStatusMsg(`Save failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div className="panel-card max-w-lg space-y-3 text-center">
+          <AlertTriangle className="mx-auto h-10 w-10 text-amber-400" />
+          <h1 className="text-xl font-bold">Configure Firebase Environment Variables</h1>
+          <p className="text-sm text-slate-400">
+            Copy <code className="text-cyan-signal">.env.example</code> to <code className="text-cyan-signal">.env.local</code> (or set them in Vercel Project Settings) with your Firebase Web SDK keys. Never add service-account private keys here.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authLoading) {
+    return <div className="flex min-h-screen items-center justify-center text-sm text-slate-400">Loading Admin Command Center…</div>;
+  }
+
+  if (!user) {
+    return (
+      <div className="flex min-h-screen items-center justify-center p-6">
+        <div className="panel-card max-w-md space-y-5 text-center">
+          <Radio className="mx-auto h-12 w-12 text-cyan-signal" />
+          <div>
+            <h1 className="text-2xl font-bold">Live Studio Pro Admin</h1>
+            <p className="mt-1 text-sm text-slate-400">Sign in with your verified administrator Google account.</p>
+          </div>
+          <button onClick={() => auth && signInWithPopup(auth, googleProvider)} className="btn-primary w-full">
+            Sign in with Google
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col md:flex-row">
+      <aside className="w-full border-b border-console-border bg-console p-4 md:w-64 md:border-b-0 md:border-r">
+        <div className="mb-6 flex items-center gap-2.5 px-2">
+          <Radio className="h-6 w-6 text-cyan-signal" />
+          <div>
+            <div className="text-sm font-bold">Live Studio Pro</div>
+            <div className="text-xs text-slate-400">Admin v3.0</div>
+          </div>
+        </div>
+        <nav className="flex flex-wrap gap-1 md:flex-col">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setTab(item.id)}
+                className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition ${
+                  active ? 'bg-cyan-signal/15 font-semibold text-cyan-signal' : 'text-slate-300 hover:bg-console-high'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+        <div className="mt-6 border-t border-console-border pt-4">
+          <div className="truncate px-2 text-xs text-slate-400">{user.email}</div>
+          <button onClick={() => auth && signOut(auth)} className="btn-secondary mt-2 w-full">
+            <LogOut className="h-4 w-4" /> Sign Out
+          </button>
+        </div>
+      </aside>
+
+      <main className="flex-1 p-5 md:p-8">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-2xl font-bold capitalize">{NAV_ITEMS.find((n) => n.id === tab)?.label}</h1>
+          {statusMsg && <div className="rounded-xl border border-cyan-signal/40 bg-cyan-signal/10 px-3 py-1.5 text-xs text-cyan-signal">{statusMsg}</div>}
+        </div>
+
+        {tab === 'overview' && <OverviewTab installations={installations} sessions={sessions} crashes={crashes} tickets={tickets} />}
+        {tab === 'analytics' && (
+          <AnalyticsAndCrashesTab
+            installations={installations}
+            crashes={crashes}
+            onDeleteCrash={async (id) => {
+              if (!db) return;
+              await deleteDoc(doc(db, 'crash_reports', id));
+              await loadAll();
+            }}
+          />
+        )}
+        {tab === 'branding' && (
+          <BrandingAndFlagsForm
+            branding={branding}
+            features={features}
+            saving={saving}
+            onSaveBranding={(b) => writeConfig('branding', { ...b }, `Updated branding (${b.appName})`)}
+            onSaveFeatures={(f) => writeConfig('features', { ...f }, 'Updated remote feature flags')}
+          />
+        )}
+        {tab === 'updates' && (
+          <UpdatesForm
+            updates={updates}
+            saving={saving}
+            onSave={(u) => writeConfig('updates', { ...u }, `Published update v${u.latestVersionName} (${u.latestVersionCode})`)}
+          />
+        )}
+        {tab === 'ads' && (
+          <AdsForm
+            ads={ads}
+            saving={saving}
+            onSave={(a) => writeConfig('ads', { ...a }, `Ads enabled=${a.enabled}, testMode=${a.testMode}`)}
+          />
+        )}
+        {tab === 'announcements' && (
+          <AnnouncementsAndMaintenanceForm
+            announcement={announcement}
+            maintenance={maintenance}
+            saving={saving}
+            onSaveAnnouncement={(a) => writeConfig('announcements', { ...a }, `Announcement enabled=${a.enabled}`)}
+            onSaveMaintenance={(m) => writeConfig('maintenance', { ...m }, `Maintenance enabled=${m.enabled}`)}
+          />
+        )}
+        {tab === 'developer' && (
+          <DeveloperAndSocialForm
+            developer={developer}
+            social={social}
+            saving={saving}
+            onSaveDeveloper={(d) => writeConfig('developer', { ...d }, `Updated developer profile (${d.name})`)}
+            onSaveSocial={(s) => writeConfig('social', { ...s }, 'Updated social links')}
+          />
+        )}
+        {tab === 'support' && (
+          <SupportCenterTab
+            tickets={tickets}
+            onReply={async (id, status, reply) => {
+              if (!db || !user) return;
+              await updateDoc(doc(db, 'support_tickets', id), { status, adminReply: reply, updatedAt: serverTimestamp() });
+              await setDoc(doc(db, 'admin_logs', `log_${Date.now()}`), {
+                adminUid: user.uid,
+                adminEmail: user.email || ADMIN_BOOTSTRAP_EMAIL,
+                action: 'ticket_reply',
+                target: `support_tickets/${id}`,
+                summary: `Set status=${status}`,
+                createdAt: serverTimestamp(),
+              });
+              await loadAll();
+            }}
+          />
+        )}
+        {tab === 'admins' && (
+          <AdminsRbacTab
+            admins={admins}
+            onAddAdmin={async (uid, email, displayName, role) => {
+              if (!db || !user) return;
+              await setDoc(doc(db, 'admins', uid), { email, displayName, role, createdAt: serverTimestamp(), updatedAt: serverTimestamp() });
+              await setDoc(doc(db, 'admin_logs', `log_${Date.now()}`), {
+                adminUid: user.uid,
+                adminEmail: user.email || ADMIN_BOOTSTRAP_EMAIL,
+                action: 'admin_add',
+                target: `admins/${uid}`,
+                summary: `Assigned ${role} to ${email}`,
+                createdAt: serverTimestamp(),
+              });
+              await loadAll();
+            }}
+            onDeleteAdmin={async (uid) => {
+              if (!db) return;
+              await deleteDoc(doc(db, 'admins', uid));
+              await loadAll();
+            }}
+          />
+        )}
+        {tab === 'logs' && <AuditLogsTab logs={logs} />}
+      </main>
+    </div>
+  );
+}

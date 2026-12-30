@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Live Studio Pro</string>
+    <string name="channel_broadcast_name">লাইভ ব্রডকাস্ট ইঞ্জিন</string>
+    <string name="channel_broadcast_desc">ব্রডকাস্ট চলার সময় স্ক্রিন ক্যাপচার ও RTMP স্ট্রিমিং সক্রিয় রাখে।</string>
+    <string name="notif_broadcast_title">লাইভ স্টুডিও প্রো চালু আছে</string>
+    <string name="notif_broadcast_streaming">RTMP এন্ডপয়েন্টে লাইভ স্ট্রিমিং চলছে</string>
+    <string name="notif_broadcast_capturing">স্ক্রিন ক্যাপচার সেশন চলছে</string>
+    <string name="notif_broadcast_recording">ডিভাইসে স্থানীয়ভাবে MP4 রেকর্ড হচ্ছে</string>
+    <string name="notif_action_stop">বন্ধ করুন</string>
+    <string name="channel_schedule_name">নির্ধারিত ব্রডকাস্ট</string>
+    <string name="channel_schedule_desc">নির্ধারিত লাইভ স্টুডিও প্রো ব্রডকাস্টের সময় হলে অ্যালার্ট দেয়।</string>
+    <string name="notif_schedule_title">নির্ধারিত ব্রডকাস্ট প্রস্তুত</string>
+</resources>

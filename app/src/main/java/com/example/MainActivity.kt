@@ -27,11 +27,16 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.io.File
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.data.GoogleAuthHelper
 import com.example.model.BroadcastState
 import com.example.model.LayerType
 import com.example.ui.StudioScreen
 import com.example.ui.StudioViewModel
 import com.example.ui.theme.LiveStudioProTheme
+import com.example.util.LocalAppLanguage
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -67,7 +72,12 @@ class MainActivity : ComponentActivity() {
                 )
                 onDispose {}
             }
-            LiveStudioProTheme(themeMode = uiState.themeMode) {
+            val scope = rememberCoroutineScope()
+            LiveStudioProTheme(
+                themeMode = uiState.themeMode,
+                accentPreset = uiState.accentPreset,
+            ) {
+                CompositionLocalProvider(LocalAppLanguage provides uiState.appLanguage) {
                 val broadcastState by studioViewModel.broadcastState.collectAsStateWithLifecycle()
                 val screenPreviewBitmap by studioViewModel.screenPreviewBitmap.collectAsStateWithLifecycle()
                 val isScreenCaptureActive by studioViewModel.isScreenCaptureActive.collectAsStateWithLifecycle()
@@ -79,12 +89,16 @@ class MainActivity : ComponentActivity() {
 
                 var pendingLayerImageType by remember { mutableStateOf<LayerType?>(null) }
 
-                // Sync runtime permissions on launch
+                // Sync runtime permissions on launch & attempt silent Google Credential Manager sign-in
                 LaunchedEffect(Unit) {
                     studioViewModel.updatePermissionStates(
                         cameraGranted = hasPermission(Manifest.permission.CAMERA),
                         micGranted = hasPermission(Manifest.permission.RECORD_AUDIO),
                     )
+                    val restored = GoogleAuthHelper.attemptAutoSignIn(this@MainActivity)
+                    if (restored.isSignedIn) {
+                        studioViewModel.onSignedInAccount(restored)
+                    }
                 }
 
                 // Keep screen awake during live broadcast, recording, or active screen capture
@@ -256,7 +270,25 @@ class MainActivity : ComponentActivity() {
                     onPickBgmAudio = { bgmAudioPicker.launch(arrayOf("audio/*")) },
                     onPlayRecording = { path -> launchRecordingIntent(path, share = false) },
                     onShareRecording = { path -> launchRecordingIntent(path, share = true) },
+                    onSignInGoogle = {
+                        scope.launch {
+                            GoogleAuthHelper.signInInteractive(this@MainActivity)
+                                .onSuccess { studioViewModel.onSignedInAccount(it) }
+                                .onFailure { err ->
+                                    studioViewModel.onSignedInAccount(
+                                        uiState.authAccount.copy(lastError = err.message.orEmpty()),
+                                    )
+                                }
+                        }
+                    },
+                    onSignOutGoogle = {
+                        scope.launch {
+                            GoogleAuthHelper.signOut(this@MainActivity)
+                            studioViewModel.onSignedInAccount(com.example.model.AuthAccountState())
+                        }
+                    },
                 )
+                }
             }
         }
     }
