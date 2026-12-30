@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -98,6 +99,7 @@ import com.example.model.VideoPlaybackState
 import com.example.model.VideoSourceType
 import com.example.ads.StudioBannerAdSlot
 import com.example.ads.StudioInterstitialDialog
+import com.example.ads.StudioRewardedAdDialog
 import com.example.model.UpdateCheckResult
 import com.example.ui.components.AnalyticsPanel
 import com.example.ui.components.AnnouncementBannerCard
@@ -105,8 +107,10 @@ import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.DashboardPanel
 import com.example.ui.components.GuidedSetupDialog
 import com.example.ui.components.MaintenanceBannerCard
+import com.example.ui.components.PremiumScreen
 import com.example.ui.components.ScenesPanel
 import com.example.ui.components.SettingsPanel
+import com.example.ui.components.SocialJoinPromptDialog
 import com.example.ui.components.SourcesPanel
 import com.example.ui.components.StudioCanvasStage
 import com.example.ui.components.StudioWorkspacePanel
@@ -145,8 +149,23 @@ fun StudioScreen(
     // Collect video-only WebView capture state cleanly
     val facebookVideoCaptureState by viewModel.facebookVideoCaptureState.collectAsStateWithLifecycle()
     val multiDestStatuses by viewModel.multiDestStatuses.collectAsStateWithLifecycle()
-    val showBannerAd = viewModel.adManager.canShowBanner(uiState.remoteConfig.ads, broadcastState, recordingState.isRecording)
-    val showNativeAd = viewModel.adManager.canShowNative(uiState.remoteConfig.ads, broadcastState, recordingState.isRecording)
+    val isPremiumAdFree = viewModel.isPremiumAdFreeNow()
+    val isPremiumActive = viewModel.isPremiumActiveNow()
+    val showBannerAd = viewModel.adManager.canShowBanner(
+        config = uiState.remoteConfig.ads,
+        broadcastState = broadcastState,
+        isRecording = recordingState.isRecording,
+        activeTab = uiState.activeTab,
+        isPremiumAdFree = isPremiumAdFree,
+        isPaymentOpen = uiState.showPremiumScreen,
+    )
+    val showNativeAd = viewModel.adManager.canShowNative(
+        config = uiState.remoteConfig.ads,
+        broadcastState = broadcastState,
+        isRecording = recordingState.isRecording,
+        isPremiumAdFree = isPremiumAdFree,
+        isPaymentOpen = uiState.showPremiumScreen,
+    )
 
     val availableUpdate = uiState.updateCheckResult as? UpdateCheckResult.UpdateAvailable
     if (uiState.showUpdateDialog && availableUpdate != null) {
@@ -160,11 +179,77 @@ fun StudioScreen(
         )
     }
 
-    if (uiState.showInterstitialAd && !viewModel.adManager.isBroadcastProtected(broadcastState, recordingState.isRecording)) {
+    if (uiState.showInterstitialAd &&
+        !isPremiumAdFree &&
+        !uiState.showPremiumScreen &&
+        !viewModel.adManager.isBroadcastProtected(broadcastState, recordingState.isRecording)
+    ) {
         StudioInterstitialDialog(
             config = uiState.remoteConfig.ads,
+            diagnostics = uiState.adDiagnostics,
+            onRemoveAdsClick = viewModel::openPremiumScreen,
             onDismiss = viewModel::dismissInterstitialAd,
         )
+    }
+
+    if (uiState.showRewardedAdDialog &&
+        !uiState.showPremiumScreen &&
+        !viewModel.adManager.isBroadcastProtected(broadcastState, recordingState.isRecording)
+    ) {
+        StudioRewardedAdDialog(
+            config = uiState.remoteConfig.ads,
+            diagnostics = uiState.adDiagnostics,
+            onClaimReward = viewModel::claimRewardedAdReward,
+            onDismiss = viewModel::dismissRewardedAdDialog,
+        )
+    }
+
+    if (uiState.showJoinPromptDialog &&
+        !uiState.showPremiumScreen &&
+        !viewModel.adManager.isBroadcastProtected(broadcastState, recordingState.isRecording)
+    ) {
+        val targetUrl = uiState.remoteConfig.joinPrompt.resolveUrl(uiState.remoteConfig.social)
+        SocialJoinPromptDialog(
+            config = uiState.remoteConfig.joinPrompt,
+            onJoin = {
+                viewModel.acceptJoinPrompt()
+                if (targetUrl.startsWith("https://")) onOpenExternalUrl(targetUrl)
+            },
+            onLater = viewModel::dismissJoinPromptLater,
+            onDontAskAgain = viewModel::dismissJoinPromptForever,
+        )
+    }
+
+    if (uiState.showPremiumScreen) {
+        val canOfferRewarded = viewModel.adManager.canShowRewarded(
+            config = uiState.remoteConfig.ads,
+            broadcastState = broadcastState,
+            isRecording = recordingState.isRecording,
+            isPremiumActive = isPremiumActive,
+            isPaymentOpen = false,
+        )
+        PremiumScreen(
+            packages = uiState.remoteConfig.packages,
+            paymentMethods = uiState.remoteConfig.paymentMethods,
+            entitlement = uiState.entitlement,
+            rewardedPassUntilMs = uiState.rewardedPassUntilMs,
+            canOfferRewardedAd = canOfferRewarded,
+            rewardedMinutes = uiState.remoteConfig.ads.rewardedAdFreeMinutes,
+            accountState = uiState.authAccount,
+            paymentRequests = uiState.paymentRequests,
+            isOffline = !networkHealth.isConnected || uiState.isOfflineConfigFallback,
+            busy = uiState.paymentBusy,
+            statusMessage = uiState.paymentStatusMsg,
+            onSignInGoogle = onSignInGoogle,
+            onRefreshStatus = {
+                viewModel.syncRemoteConfig(autoCheckUpdate = false)
+                viewModel.refreshEntitlementAndRequests()
+            },
+            onWatchRewardedAd = viewModel::openRewardedAdDialog,
+            onSubmitPayment = viewModel::submitPaymentRequest,
+            onClose = viewModel::closePremiumScreen,
+        )
+        return
     }
 
     if (uiState.showSupportSheet) {
@@ -247,6 +332,8 @@ fun StudioScreen(
                         networkHealth = networkHealth,
                         recordingState = recordingState,
                         isFullscreen = false,
+                        isPremiumActive = isPremiumActive,
+                        onOpenPremium = viewModel::openPremiumScreen,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
                     HorizontalDivider(color = p.border, thickness = 1.dp)
@@ -325,6 +412,8 @@ fun StudioScreen(
                     StudioBannerAdSlot(
                         config = uiState.remoteConfig.ads,
                         isVisible = showBannerAd,
+                        diagnostics = uiState.adDiagnostics,
+                        onRemoveAdsClick = viewModel::openPremiumScreen,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                     )
                     ActivePanelContent(
@@ -378,6 +467,8 @@ fun StudioScreen(
                         networkHealth = networkHealth,
                         recordingState = recordingState,
                         isFullscreen = false,
+                        isPremiumActive = isPremiumActive,
+                        onOpenPremium = viewModel::openPremiumScreen,
                         onToggleFullscreen = { viewModel.toggleFullscreenPreview(true) },
                     )
                     HorizontalDivider(color = p.border, thickness = 1.dp)
@@ -453,6 +544,8 @@ fun StudioScreen(
                     StudioBannerAdSlot(
                         config = uiState.remoteConfig.ads,
                         isVisible = showBannerAd,
+                        diagnostics = uiState.adDiagnostics,
+                        onRemoveAdsClick = viewModel::openPremiumScreen,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
 
@@ -521,6 +614,8 @@ private fun FullscreenPreviewLayout(
             networkHealth = networkHealth,
             recordingState = recordingState,
             isFullscreen = true,
+            isPremiumActive = viewModel.isPremiumActiveNow(),
+            onOpenPremium = viewModel::openPremiumScreen,
             onToggleFullscreen = { viewModel.toggleFullscreenPreview(false) },
         )
         StudioCanvasStage(
@@ -575,6 +670,8 @@ private fun StudioTopBar(
     networkHealth: NetworkHealth,
     recordingState: RecordingState,
     isFullscreen: Boolean,
+    isPremiumActive: Boolean = false,
+    onOpenPremium: (() -> Unit)? = null,
     onToggleFullscreen: () -> Unit,
 ) {
     val p = StudioTheme.palette
@@ -696,6 +793,37 @@ private fun StudioTopBar(
                         color = p.live,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     )
+                }
+            }
+
+            if (onOpenPremium != null) {
+                Surface(
+                    onClick = onOpenPremium,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (isPremiumActive) p.okDim else p.accentDim,
+                    border = BorderStroke(1.dp, if (isPremiumActive) p.ok else p.accent),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("topbar_premium_btn"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WorkspacePremium,
+                            contentDescription = if (isPremiumActive) "Premium active" else "Remove ads and upgrade to Premium",
+                            tint = if (isPremiumActive) p.ok else p.accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = if (isPremiumActive) "PRO" else "GO PRO",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isPremiumActive) p.ok else p.accent,
+                        )
+                    }
                 }
             }
 
@@ -1139,6 +1267,16 @@ private fun ActivePanelContent(
             scenePresets = uiState.scenePresets,
             storageBreakdown = uiState.storageBreakdown,
             adsConfig = uiState.remoteConfig.ads,
+            adDiagnostics = uiState.adDiagnostics,
+            entitlement = uiState.entitlement,
+            rewardedPassUntilMs = uiState.rewardedPassUntilMs,
+            canOfferRewardedAd = viewModel.adManager.canShowRewarded(
+                config = uiState.remoteConfig.ads,
+                broadcastState = broadcastState,
+                isRecording = recordingState.isRecording,
+                isPremiumActive = viewModel.isPremiumActiveNow(),
+                isPaymentOpen = uiState.showPremiumScreen,
+            ),
             showNativeAd = showNativeAd,
             updateChecking = uiState.updateCheckResult is UpdateCheckResult.Checking,
             onSetAppLanguage = viewModel::setAppLanguage,
@@ -1154,6 +1292,8 @@ private fun ActivePanelContent(
             onCheckUpdates = { viewModel.checkForAppUpdates(silentIfUpToDate = false) },
             onSyncRemoteConfig = { viewModel.syncRemoteConfig(autoCheckUpdate = false) },
             onOpenSupport = viewModel::openSupportSheet,
+            onOpenPremium = viewModel::openPremiumScreen,
+            onWatchRewardedAd = viewModel::openRewardedAdDialog,
             modifier = modifier,
         )
     }

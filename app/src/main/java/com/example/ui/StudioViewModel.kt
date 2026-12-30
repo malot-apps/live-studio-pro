@@ -22,6 +22,7 @@ import com.example.ads.AdManager
 import com.example.data.GoogleAuthHelper
 import com.example.data.RemoteConfigRepository
 import com.example.data.StudioPreferencesRepository
+import com.example.model.AdNetworkDiagnostics
 import com.example.model.ApkDownloadState
 import com.example.model.AppLanguage
 import com.example.model.AppThemeMode
@@ -31,13 +32,19 @@ import com.example.model.AuthAccountState
 import com.example.model.BroadcastLogEntry
 import com.example.model.BroadcastState
 import com.example.model.MultiDestStatus
+import com.example.model.PaymentMethodType
+import com.example.model.PaymentRequestItem
+import com.example.model.PremiumPackage
+import com.example.model.RemoteAnnouncement
 import com.example.model.RemoteConfigBundle
 import com.example.model.RtmpDestination
 import com.example.model.ScenePresetItem
+import com.example.model.SocialPromptState
 import com.example.model.StorageBreakdown
 import com.example.model.StudioAccentPreset
 import com.example.model.SupportTicketItem
 import com.example.model.UpdateCheckResult
+import com.example.model.UserEntitlement
 import com.example.util.AppUpdateManager
 import com.example.util.StorageManagerHelper
 import com.example.model.CaptureAudioSource
@@ -163,6 +170,19 @@ data class StudioUiState(
     val ticketBusy: Boolean = false,
     val ticketStatusMessage: String = "",
     val installId: String = "",
+    // v4.0 Premium, Dual-Network Ads & Social Prompt State
+    val showPremiumScreen: Boolean = false,
+    val showRewardedAdDialog: Boolean = false,
+    val showJoinPromptDialog: Boolean = false,
+    val entitlement: UserEntitlement = UserEntitlement(),
+    val rewardedPassUntilMs: Long = 0L,
+    val paymentRequests: List<PaymentRequestItem> = emptyList(),
+    val paymentBusy: Boolean = false,
+    val paymentStatusMsg: String = "",
+    val socialPromptState: SocialPromptState = SocialPromptState(),
+    val lastAnnouncementKey: String = "",
+    val adDiagnostics: AdNetworkDiagnostics = AdNetworkDiagnostics(),
+    val isOfflineConfigFallback: Boolean = false,
 )
 
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -191,6 +211,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     val networkHealth: StateFlow<NetworkHealth> = networkMonitor.networkHealth
     val recordingState: StateFlow<RecordingState> = broadcastEngine.recordingState
     val recordings: StateFlow<List<RecordedVideoItem>> = broadcastEngine.recordings
+    val adDiagnostics: StateFlow<AdNetworkDiagnostics> = adManager.diagnostics
 
     val localVideoEngine = LocalVideoEngine(
         context = application,
@@ -279,6 +300,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             networkMonitor.networkHealth.collect { health ->
                 broadcastEngine.currentNetworkUpstreamKbps = health.upstreamKbps
+            }
+        }
+
+        viewModelScope.launch {
+            adManager.diagnostics.collect { diag ->
+                _uiState.update { it.copy(adDiagnostics = diag) }
+            }
+        }
+
+        // Periodic expiry check so expired Premium or rewarded passes auto-restore ads & free-tier limits
+        viewModelScope.launch {
+            while (true) {
+                delay(60_000L)
+                checkExpiryAndRestoreFreeTier()
             }
         }
 
@@ -375,7 +410,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val ensuredInstallId = repository.ensureInstallId(saved.installId)
-            adManager.updateConfig(saved.cachedRemoteConfig.ads)
+            val nowMs = System.currentTimeMillis()
+            val validRewardedUntil = if (saved.rewardedPassUntilMs > nowMs) saved.rewardedPassUntilMs else 0L
+            val hydratedEntitlement = if (saved.cachedEntitlement.isActiveAt(nowMs)) {
+                saved.cachedEntitlement
+            } else {
+                saved.cachedEntitlement.copy(
+                    active = false,
+                    removeAds = false,
+                    unlockMultiDest = false,
+                    unlockProThemes = false,
+                    prioritySupport = false,
+                )
+            }
+            val annKey = announcementFingerprint(saved.cachedRemoteConfig.announcement)
+            adManager.updateConfig(saved.cachedRemoteConfig.ads, nowMs)
             _uiState.update {
                 it.copy(
                     rtmpSettings = effectiveRtmp,
@@ -410,6 +459,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     skippedUpdateVersionCode = saved.skippedUpdateVersionCode,
                     installId = ensuredInstallId,
                     authAccount = GoogleAuthHelper.currentAccountState(),
+                    rewardedPassUntilMs = validRewardedUntil,
+                    entitlement = hydratedEntitlement,
+                    socialPromptState = saved.socialPromptState,
+                    lastAnnouncementKey = saved.lastAnnouncementKey,
+                    announcementDismissed = annKey.isNotEmpty() && annKey == saved.lastAnnouncementKey,
+                    adDiagnostics = adManager.diagnostics.value,
                     isInitializing = false,
                 )
             }
@@ -505,6 +560,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setAccentPreset(preset: StudioAccentPreset) {
+        val isProTheme = preset == StudioAccentPreset.EMERALD_BROADCAST || preset == StudioAccentPreset.VIOLET_DECK
+        if (isProTheme && !hasProThemesAccessNow()) {
+            _uiState.update {
+                it.copy(
+                    showPremiumScreen = true,
+                    statusBanner = "${preset.label} is a Pro theme. Upgrade or watch a short optional rewarded ad to unlock it.",
+                )
+            }
+            return
+        }
         _uiState.update { it.copy(accentPreset = preset) }
         viewModelScope.launch {
             repository.saveAccentPreset(preset)
@@ -521,6 +586,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun addMultiDestination(name: String, platform: String, serverUrl: String, streamKey: String) {
+        val existingCount = _uiState.value.multiDestinations.size
+        if (existingCount >= 1 && !hasMultiDestUnlimitedNow()) {
+            _uiState.update {
+                it.copy(
+                    showPremiumScreen = true,
+                    statusBanner = "Free tier supports 1 secondary RTMP target. Upgrade or watch an optional rewarded ad for unlimited targets.",
+                )
+            }
+            return
+        }
         val item = RtmpDestination(
             name = name.trim(),
             platform = platform,
@@ -609,18 +684,87 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun announcementFingerprint(a: RemoteAnnouncement): String {
+        if (!a.enabled || (a.title.isBlank() && a.body.isBlank())) return ""
+        return "${a.level}|${a.title.trim()}|${a.body.trim()}|${a.actionUrl.trim()}"
+    }
+
+    fun isRewardedPassActiveNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        _uiState.value.rewardedPassUntilMs > nowMs
+
+    fun isPremiumActiveNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        _uiState.value.entitlement.isActiveAt(nowMs)
+
+    fun isPremiumAdFreeNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        _uiState.value.entitlement.shouldRemoveAds(nowMs) || isRewardedPassActiveNow(nowMs)
+
+    fun hasMultiDestUnlimitedNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        _uiState.value.entitlement.hasMultiDestUnlock(nowMs) || isRewardedPassActiveNow(nowMs)
+
+    fun hasProThemesAccessNow(nowMs: Long = System.currentTimeMillis()): Boolean =
+        _uiState.value.entitlement.hasProThemesUnlock(nowMs) || isRewardedPassActiveNow(nowMs)
+
+    internal fun checkExpiryAndRestoreFreeTier(nowMs: Long = System.currentTimeMillis()) {
+        val st = _uiState.value
+        val rewardedExpired = st.rewardedPassUntilMs > 0L && st.rewardedPassUntilMs <= nowMs
+        val premiumExpired = st.entitlement.active && !st.entitlement.isActiveAt(nowMs)
+        if (!rewardedExpired && !premiumExpired) return
+
+        val nextEnt = if (premiumExpired) {
+            st.entitlement.copy(
+                active = false,
+                removeAds = false,
+                unlockMultiDest = false,
+                unlockProThemes = false,
+                prioritySupport = false,
+            )
+        } else st.entitlement
+        val nextRewarded = if (rewardedExpired) 0L else st.rewardedPassUntilMs
+        val isProTheme = st.accentPreset == StudioAccentPreset.EMERALD_BROADCAST || st.accentPreset == StudioAccentPreset.VIOLET_DECK
+        val nextAccent = if (isProTheme && !nextEnt.hasProThemesUnlock(nowMs) && nextRewarded <= nowMs) {
+            StudioAccentPreset.OBSIDIAN_CYAN
+        } else st.accentPreset
+
+        _uiState.update {
+            it.copy(
+                entitlement = nextEnt,
+                rewardedPassUntilMs = nextRewarded,
+                accentPreset = nextAccent,
+                statusBanner = if (premiumExpired) {
+                    "Your Premium package expired. Free tier and ad placements have been restored."
+                } else {
+                    "Your temporary ad-free pass expired."
+                },
+            )
+        }
+        viewModelScope.launch {
+            if (rewardedExpired) repository.saveRewardedPassUntilMs(0L)
+            if (premiumExpired) repository.saveCachedEntitlement(nextEnt)
+            if (nextAccent != st.accentPreset) repository.saveAccentPreset(nextAccent)
+        }
+        appendLog(LogLevel.INFO, if (premiumExpired) "Premium expired — restored free tier & ads." else "Rewarded pass expired.")
+    }
+
     fun syncRemoteConfig(autoCheckUpdate: Boolean = false) {
         viewModelScope.launch {
-            remoteConfigRepo.fetchRemoteConfigBundle().onSuccess { bundle ->
+            val previousCache = _uiState.value.remoteConfig
+            remoteConfigRepo.fetchRemoteConfigBundle(fallback = previousCache).onSuccess { bundle ->
                 adManager.updateConfig(bundle.ads)
+                val newAnnKey = announcementFingerprint(bundle.announcement)
+                val keepDismissed = newAnnKey.isEmpty() || newAnnKey == _uiState.value.lastAnnouncementKey
                 _uiState.update {
                     it.copy(
                         remoteConfig = bundle,
-                        announcementDismissed = false,
+                        isOfflineConfigFallback = false,
+                        announcementDismissed = keepDismissed && it.announcementDismissed || newAnnKey.isEmpty(),
+                        adDiagnostics = adManager.diagnostics.value,
                     )
                 }
                 repository.saveCachedRemoteConfig(bundle)
-                appendLog(LogLevel.OK, "Remote config synced (ads=${if (bundle.ads.enabled) "ON" else "OFF"}). ")
+                appendLog(
+                    LogLevel.OK,
+                    "Remote config synced (ads=${if (bundle.ads.enabled) "ON" else "OFF"}, network=${adManager.adapterLabel()}).",
+                )
                 if (_uiState.value.authAccount.isSignedIn) {
                     remoteConfigRepo.recordInstallationHeartbeat(
                         installId = _uiState.value.installId,
@@ -628,11 +772,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         appVersionName = BuildConfig.VERSION_NAME,
                         languageCode = _uiState.value.appLanguage.code,
                     )
+                    refreshEntitlementAndRequests()
                 }
+                maybeShowSocialJoinPrompt()
                 if (autoCheckUpdate && bundle.features.autoUpdaterEnabled) {
                     checkForAppUpdates(silentIfUpToDate = true)
                 }
-            }.onFailure {
+            }.onFailure { err ->
+                // Preserve cached remote config when offline — NEVER overwrite with blank defaults!
+                _uiState.update { it.copy(isOfflineConfigFallback = true) }
+                appendLog(LogLevel.WARN, "Offline: using cached remote config (${err.message ?: "network unavailable"}). ")
                 if (autoCheckUpdate) {
                     checkForAppUpdates(silentIfUpToDate = true)
                 }
@@ -640,8 +789,154 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun refreshEntitlementAndRequests() {
+        if (!_uiState.value.authAccount.isSignedIn) return
+        viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
+            remoteConfigRepo.fetchMyEntitlement(nowMs).onSuccess { ent ->
+                val wasActive = _uiState.value.entitlement.isActiveAt(nowMs)
+                _uiState.update { it.copy(entitlement = ent) }
+                repository.saveCachedEntitlement(ent)
+                if (wasActive && !ent.isActiveAt(nowMs)) {
+                    checkExpiryAndRestoreFreeTier(nowMs)
+                }
+            }
+            val reqs = remoteConfigRepo.fetchMyPaymentRequests()
+            _uiState.update { it.copy(paymentRequests = reqs) }
+        }
+    }
+
+    fun openPremiumScreen() {
+        _uiState.update { it.copy(showPremiumScreen = true, paymentStatusMsg = "") }
+        if (_uiState.value.authAccount.isSignedIn) {
+            refreshEntitlementAndRequests()
+        }
+    }
+
+    fun closePremiumScreen() {
+        _uiState.update { it.copy(showPremiumScreen = false, paymentStatusMsg = "") }
+    }
+
+    fun openRewardedAdDialog() {
+        val st = _uiState.value
+        val canShow = adManager.canShowRewarded(
+            config = st.remoteConfig.ads,
+            broadcastState = broadcastState.value,
+            isRecording = recordingState.value.isRecording,
+            isPremiumActive = isPremiumActiveNow(),
+            isPaymentOpen = false,
+        )
+        if (!canShow) {
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (adManager.isBroadcastProtected(broadcastState.value, recordingState.value.isRecording)) {
+                        "Rewarded ads are paused during live broadcasts and recording."
+                    } else {
+                        "Rewarded ads are currently unavailable. Please try again later."
+                    },
+                )
+            }
+            return
+        }
+        _uiState.update { it.copy(showRewardedAdDialog = true) }
+    }
+
+    fun dismissRewardedAdDialog() {
+        _uiState.update { it.copy(showRewardedAdDialog = false) }
+    }
+
+    fun claimRewardedAdReward() {
+        val minutes = _uiState.value.remoteConfig.ads.rewardedAdFreeMinutes.coerceIn(5, 1440)
+        val nowMs = System.currentTimeMillis()
+        val base = maxOf(nowMs, _uiState.value.rewardedPassUntilMs)
+        val nextUntil = base + (minutes * 60_000L)
+        _uiState.update {
+            it.copy(
+                showRewardedAdDialog = false,
+                rewardedPassUntilMs = nextUntil,
+                statusBanner = "Unlocked $minutes minutes ad-free + Pro perks!",
+            )
+        }
+        viewModelScope.launch { repository.saveRewardedPassUntilMs(nextUntil) }
+        appendLog(LogLevel.OK, "Rewarded ad completed — granted $minutes min temporary ad-free pass.")
+    }
+
+    fun submitPaymentRequest(
+        pkg: PremiumPackage,
+        method: PaymentMethodType,
+        senderNumber: String,
+        transactionId: String,
+        note: String,
+    ) {
+        _uiState.update { it.copy(paymentBusy = true, paymentStatusMsg = "") }
+        viewModelScope.launch {
+            remoteConfigRepo.submitPaymentRequest(
+                pkg = pkg,
+                method = method,
+                senderNumberRaw = senderNumber,
+                transactionIdRaw = transactionId,
+                note = note,
+            ).onSuccess {
+                val reqs = remoteConfigRepo.fetchMyPaymentRequests()
+                _uiState.update {
+                    it.copy(
+                        paymentBusy = false,
+                        paymentRequests = reqs,
+                        paymentStatusMsg = "Payment request submitted! An admin will verify your TrxID and activate your package.",
+                    )
+                }
+                appendLog(LogLevel.OK, "Submitted ${method.label} payment request for ${pkg.name}.")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        paymentBusy = false,
+                        paymentStatusMsg = err.message ?: "Failed to submit payment request. Check your connection and try again.",
+                    )
+                }
+                appendLog(LogLevel.ERROR, "Payment request failed: ${err.message}")
+            }
+        }
+    }
+
+    fun maybeShowSocialJoinPrompt(nowMs: Long = System.currentTimeMillis()) {
+        val st = _uiState.value
+        val isProtected = st.showPremiumScreen ||
+            st.showUpdateDialog ||
+            st.showInterstitialAd ||
+            st.showRewardedAdDialog ||
+            adManager.isBroadcastProtected(broadcastState.value, recordingState.value.isRecording)
+        if (st.socialPromptState.shouldShow(st.remoteConfig.joinPrompt, st.remoteConfig.social, nowMs, isProtected)) {
+            val updated = st.socialPromptState.copy(
+                lastShownMs = nowMs,
+                shownCount = st.socialPromptState.shownCount + 1,
+            )
+            _uiState.update { it.copy(showJoinPromptDialog = true, socialPromptState = updated) }
+            viewModelScope.launch { repository.saveSocialPromptState(updated) }
+        }
+    }
+
+    fun dismissJoinPromptLater() {
+        _uiState.update { it.copy(showJoinPromptDialog = false) }
+    }
+
+    fun dismissJoinPromptForever() {
+        val updated = _uiState.value.socialPromptState.copy(dismissedForever = true)
+        _uiState.update { it.copy(showJoinPromptDialog = false, socialPromptState = updated) }
+        viewModelScope.launch { repository.saveSocialPromptState(updated) }
+    }
+
+    fun acceptJoinPrompt() {
+        val updated = _uiState.value.socialPromptState.copy(dismissedForever = true)
+        _uiState.update { it.copy(showJoinPromptDialog = false, socialPromptState = updated) }
+        viewModelScope.launch { repository.saveSocialPromptState(updated) }
+    }
+
     fun dismissAnnouncement() {
-        _uiState.update { it.copy(announcementDismissed = true) }
+        val key = announcementFingerprint(_uiState.value.remoteConfig.announcement)
+        _uiState.update { it.copy(announcementDismissed = true, lastAnnouncementKey = key) }
+        if (key.isNotEmpty()) {
+            viewModelScope.launch { repository.saveLastAnnouncementKey(key) }
+        }
     }
 
     fun checkForAppUpdates(silentIfUpToDate: Boolean = false) {
@@ -722,7 +1017,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun maybeShowInterstitialAfterIdleEvent() {
         val st = _uiState.value
-        if (adManager.canShowInterstitial(st.remoteConfig.ads, broadcastState.value, recordingState.value.isRecording)) {
+        if (adManager.canShowInterstitial(
+                config = st.remoteConfig.ads,
+                broadcastState = broadcastState.value,
+                isRecording = recordingState.value.isRecording,
+                isPremiumAdFree = isPremiumAdFreeNow(),
+                isPaymentOpen = st.showPremiumScreen,
+            )
+        ) {
             adManager.markInterstitialShown()
             _uiState.update { it.copy(showInterstitialAd = true) }
         }
@@ -759,7 +1061,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val list = remoteConfigRepo.fetchMySupportTickets()
                 _uiState.update { it.copy(mySupportTickets = list) }
+                refreshEntitlementAndRequests()
             }
+        } else {
+            val cleared = UserEntitlement()
+            _uiState.update { it.copy(entitlement = cleared, paymentRequests = emptyList(), mySupportTickets = emptyList()) }
+            viewModelScope.launch { repository.saveCachedEntitlement(cleared) }
         }
     }
 

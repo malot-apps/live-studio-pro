@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.AppLanguage
@@ -12,6 +13,10 @@ import com.example.model.AudioDspSettings
 import com.example.model.AudioMixSettings
 import com.example.model.DeveloperProfile
 import com.example.model.EncoderBitrateMode
+import com.example.model.PaymentMethodConfig
+import com.example.model.PaymentMethodType
+import com.example.model.PaymentMethodsBundle
+import com.example.model.PremiumPackage
 import com.example.model.RemoteAdsConfig
 import com.example.model.RemoteAnnouncement
 import com.example.model.RemoteBrandingConfig
@@ -21,8 +26,11 @@ import com.example.model.RemoteMaintenanceConfig
 import com.example.model.RemoteUpdateConfig
 import com.example.model.RtmpDestination
 import com.example.model.ScenePresetItem
+import com.example.model.SocialJoinPromptConfig
 import com.example.model.SocialLinks
+import com.example.model.SocialPromptState
 import com.example.model.StudioAccentPreset
+import com.example.model.UserEntitlement
 import com.example.model.ExperienceMode
 import com.example.model.LayerAnimation
 import com.example.model.LayerType
@@ -71,6 +79,10 @@ data class PersistedStudioConfig(
     val installId: String = "",
     val skippedUpdateVersionCode: Int = 0,
     val cachedRemoteConfig: RemoteConfigBundle = RemoteConfigBundle(),
+    val rewardedPassUntilMs: Long = 0L,
+    val cachedEntitlement: UserEntitlement = UserEntitlement(),
+    val socialPromptState: SocialPromptState = SocialPromptState(),
+    val lastAnnouncementKey: String = "",
 )
 
 class StudioPreferencesRepository(private val context: Context) {
@@ -113,6 +125,10 @@ class StudioPreferencesRepository(private val context: Context) {
         val INSTALL_ID = stringPreferencesKey("anonymous_install_id")
         val SKIPPED_UPDATE_CODE = intPreferencesKey("skipped_update_version_code")
         val CACHED_REMOTE_CONFIG = stringPreferencesKey("cached_remote_config_json")
+        val REWARDED_PASS_UNTIL_MS = longPreferencesKey("rewarded_pass_until_ms")
+        val CACHED_ENTITLEMENT = stringPreferencesKey("cached_entitlement_json")
+        val SOCIAL_PROMPT_STATE = stringPreferencesKey("social_prompt_state_json")
+        val LAST_ANNOUNCEMENT_KEY = stringPreferencesKey("last_announcement_key")
     }
 
     val configFlow: Flow<PersistedStudioConfig> = context.studioDataStore.data.map { prefs ->
@@ -168,6 +184,10 @@ class StudioPreferencesRepository(private val context: Context) {
         val installId = prefs[Keys.INSTALL_ID].orEmpty()
         val skippedUpdate = prefs[Keys.SKIPPED_UPDATE_CODE] ?: 0
         val cachedRemote = prefs[Keys.CACHED_REMOTE_CONFIG]?.let { decodeRemoteConfig(it) } ?: RemoteConfigBundle()
+        val rewardedPassUntilMs = prefs[Keys.REWARDED_PASS_UNTIL_MS] ?: 0L
+        val cachedEntitlement = prefs[Keys.CACHED_ENTITLEMENT]?.let { decodeEntitlement(it) } ?: UserEntitlement()
+        val socialPromptState = prefs[Keys.SOCIAL_PROMPT_STATE]?.let { decodeSocialPromptState(it) } ?: SocialPromptState()
+        val lastAnnouncementKey = prefs[Keys.LAST_ANNOUNCEMENT_KEY].orEmpty()
         PersistedStudioConfig(
             rtmpSettings = rtmp,
             outputFormat = format,
@@ -193,6 +213,10 @@ class StudioPreferencesRepository(private val context: Context) {
             installId = installId,
             skippedUpdateVersionCode = skippedUpdate,
             cachedRemoteConfig = cachedRemote,
+            rewardedPassUntilMs = rewardedPassUntilMs,
+            cachedEntitlement = cachedEntitlement,
+            socialPromptState = socialPromptState,
+            lastAnnouncementKey = lastAnnouncementKey,
         )
     }
 
@@ -358,6 +382,77 @@ class StudioPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun saveRewardedPassUntilMs(untilMs: Long) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.REWARDED_PASS_UNTIL_MS] = untilMs.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun saveCachedEntitlement(entitlement: UserEntitlement) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.CACHED_ENTITLEMENT] = encodeEntitlement(entitlement)
+        }
+    }
+
+    suspend fun saveSocialPromptState(state: SocialPromptState) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.SOCIAL_PROMPT_STATE] = encodeSocialPromptState(state)
+        }
+    }
+
+    suspend fun saveLastAnnouncementKey(key: String) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.LAST_ANNOUNCEMENT_KEY] = key.take(200)
+        }
+    }
+
+    internal fun encodeEntitlement(e: UserEntitlement): String = JSONObject().apply {
+        put("active", e.active)
+        put("packageId", e.packageId)
+        put("packageName", e.packageName)
+        put("removeAds", e.removeAds)
+        put("unlockMultiDest", e.unlockMultiDest)
+        put("unlockProThemes", e.unlockProThemes)
+        put("prioritySupport", e.prioritySupport)
+        put("durationDays", e.durationDays)
+        put("startedAtMs", e.startedAtMs)
+        put("expiresAtMs", e.expiresAtMs)
+        put("serverVerifiedAtMs", e.serverVerifiedAtMs)
+    }.toString()
+
+    internal fun decodeEntitlement(json: String): UserEntitlement = runCatching {
+        val o = JSONObject(json)
+        UserEntitlement(
+            active = o.optBoolean("active", false),
+            packageId = o.optString("packageId"),
+            packageName = o.optString("packageName"),
+            removeAds = o.optBoolean("removeAds", false),
+            unlockMultiDest = o.optBoolean("unlockMultiDest", false),
+            unlockProThemes = o.optBoolean("unlockProThemes", false),
+            prioritySupport = o.optBoolean("prioritySupport", false),
+            durationDays = o.optInt("durationDays", 0),
+            startedAtMs = o.optLong("startedAtMs", 0L),
+            expiresAtMs = o.optLong("expiresAtMs", 0L),
+            serverVerifiedAtMs = o.optLong("serverVerifiedAtMs", 0L),
+            fromCache = true,
+        )
+    }.getOrDefault(UserEntitlement())
+
+    internal fun encodeSocialPromptState(s: SocialPromptState): String = JSONObject().apply {
+        put("lastShownMs", s.lastShownMs)
+        put("shownCount", s.shownCount)
+        put("dismissedForever", s.dismissedForever)
+    }.toString()
+
+    internal fun decodeSocialPromptState(json: String): SocialPromptState = runCatching {
+        val o = JSONObject(json)
+        SocialPromptState(
+            lastShownMs = o.optLong("lastShownMs", 0L),
+            shownCount = o.optInt("shownCount", 0),
+            dismissedForever = o.optBoolean("dismissedForever", false),
+        )
+    }.getOrDefault(SocialPromptState())
+
     internal fun encodeAudioDsp(dsp: AudioDspSettings): String = JSONObject().apply {
         put("noiseGateEnabled", dsp.noiseGateEnabled)
         put("noiseGateThresholdDb", dsp.noiseGateThresholdDb.toDouble())
@@ -477,8 +572,16 @@ class StudioPreferencesRepository(private val context: Context) {
             put("bannerEnabled", b.ads.bannerEnabled)
             put("nativeEnabled", b.ads.nativeEnabled)
             put("interstitialEnabled", b.ads.interstitialEnabled)
+            put("rewardedEnabled", b.ads.rewardedEnabled)
             put("testMode", b.ads.testMode)
             put("interstitialMinIntervalSec", b.ads.interstitialMinIntervalSec)
+            put("rewardedAdFreeMinutes", b.ads.rewardedAdFreeMinutes)
+            put("primaryNetwork", b.ads.primaryNetwork)
+            put("fallbackEnabled", b.ads.fallbackEnabled)
+            put("unityGameId", b.ads.unityGameId)
+            put("unityBannerUnitId", b.ads.unityBannerUnitId)
+            put("unityInterstitialUnitId", b.ads.unityInterstitialUnitId)
+            put("unityRewardedUnitId", b.ads.unityRewardedUnitId)
             put("startIoAppId", b.ads.startIoAppId)
         })
         put("maintenance", JSONObject().apply {
@@ -519,6 +622,46 @@ class StudioPreferencesRepository(private val context: Context) {
             put("actionUrl", b.announcement.actionUrl)
             put("level", b.announcement.level)
         })
+        put("packages", JSONArray().apply {
+            b.packages.forEach { pkg ->
+                put(JSONObject().apply {
+                    put("id", pkg.id)
+                    put("name", pkg.name)
+                    put("tagline", pkg.tagline)
+                    put("priceBdt", pkg.priceBdt)
+                    put("priceUsd", pkg.priceUsd)
+                    put("durationDays", pkg.durationDays)
+                    put("features", JSONArray(pkg.features))
+                    put("removeAds", pkg.removeAds)
+                    put("unlockMultiDest", pkg.unlockMultiDest)
+                    put("unlockProThemes", pkg.unlockProThemes)
+                    put("prioritySupport", pkg.prioritySupport)
+                    put("popular", pkg.popular)
+                    put("enabled", pkg.enabled)
+                })
+            }
+        })
+        put("paymentMethods", JSONObject().apply {
+            fun encodeMethod(m: PaymentMethodConfig) = JSONObject().apply {
+                put("enabled", m.enabled)
+                put("number", m.number)
+                put("accountType", m.accountType)
+                put("instructions", m.instructions)
+            }
+            put("bkash", encodeMethod(b.paymentMethods.bkash))
+            put("nagad", encodeMethod(b.paymentMethods.nagad))
+            put("rocket", encodeMethod(b.paymentMethods.rocket))
+            put("generalNote", b.paymentMethods.generalNote)
+        })
+        put("joinPrompt", JSONObject().apply {
+            put("enabled", b.joinPrompt.enabled)
+            put("title", b.joinPrompt.title)
+            put("body", b.joinPrompt.body)
+            put("ctaLabel", b.joinPrompt.ctaLabel)
+            put("platform", b.joinPrompt.platform)
+            put("intervalHours", b.joinPrompt.intervalHours)
+            put("maxShows", b.joinPrompt.maxShows)
+        })
     }.toString()
 
     internal fun decodeRemoteConfig(json: String): RemoteConfigBundle = runCatching {
@@ -552,8 +695,16 @@ class StudioPreferencesRepository(private val context: Context) {
                 bannerEnabled = ad?.optBoolean("bannerEnabled", true) ?: true,
                 nativeEnabled = ad?.optBoolean("nativeEnabled", true) ?: true,
                 interstitialEnabled = ad?.optBoolean("interstitialEnabled", false) ?: false,
+                rewardedEnabled = ad?.optBoolean("rewardedEnabled", true) ?: true,
                 testMode = ad?.optBoolean("testMode", true) ?: true,
                 interstitialMinIntervalSec = (ad?.optInt("interstitialMinIntervalSec", 180) ?: 180).coerceIn(30, 86400),
+                rewardedAdFreeMinutes = (ad?.optInt("rewardedAdFreeMinutes", 60) ?: 60).coerceIn(5, 1440),
+                primaryNetwork = ad?.optString("primaryNetwork").orEmpty().ifBlank { "unity_ads" },
+                fallbackEnabled = ad?.optBoolean("fallbackEnabled", true) ?: true,
+                unityGameId = ad?.optString("unityGameId").orEmpty(),
+                unityBannerUnitId = ad?.optString("unityBannerUnitId").orEmpty().ifBlank { "Banner_Android" },
+                unityInterstitialUnitId = ad?.optString("unityInterstitialUnitId").orEmpty().ifBlank { "Interstitial_Android" },
+                unityRewardedUnitId = ad?.optString("unityRewardedUnitId").orEmpty().ifBlank { "Rewarded_Android" },
                 startIoAppId = ad?.optString("startIoAppId").orEmpty(),
             ),
             maintenance = RemoteMaintenanceConfig(
@@ -594,6 +745,71 @@ class StudioPreferencesRepository(private val context: Context) {
                 actionUrl = an?.optString("actionUrl").orEmpty(),
                 level = an?.optString("level").orEmpty().ifBlank { "info" },
             ),
+            packages = run {
+                val arr = o.optJSONArray("packages") ?: return@run PremiumPackage.defaults()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val p = arr.optJSONObject(i) ?: continue
+                        val id = p.optString("id")
+                        val name = p.optString("name")
+                        val priceBdt = p.optInt("priceBdt", 0)
+                        val days = p.optInt("durationDays", 0)
+                        if (id.isBlank() || name.isBlank() || priceBdt <= 0 || days <= 0) continue
+                        val fArr = p.optJSONArray("features")
+                        val feats = if (fArr != null) List(fArr.length()) { idx -> fArr.optString(idx) }.filter { it.isNotBlank() } else emptyList()
+                        add(
+                            PremiumPackage(
+                                id = id,
+                                name = name,
+                                tagline = p.optString("tagline"),
+                                priceBdt = priceBdt,
+                                priceUsd = p.optDouble("priceUsd", 0.0),
+                                durationDays = days,
+                                features = feats,
+                                removeAds = p.optBoolean("removeAds", true),
+                                unlockMultiDest = p.optBoolean("unlockMultiDest", false),
+                                unlockProThemes = p.optBoolean("unlockProThemes", true),
+                                prioritySupport = p.optBoolean("prioritySupport", false),
+                                popular = p.optBoolean("popular", false),
+                                enabled = p.optBoolean("enabled", true),
+                            ),
+                        )
+                    }
+                }.ifEmpty { PremiumPackage.defaults() }
+            },
+            paymentMethods = run {
+                val pm = o.optJSONObject("paymentMethods") ?: return@run PaymentMethodsBundle()
+                val def = PaymentMethodsBundle()
+                fun decodeM(key: String, type: PaymentMethodType, fb: PaymentMethodConfig): PaymentMethodConfig {
+                    val m = pm.optJSONObject(key) ?: return fb
+                    return PaymentMethodConfig(
+                        type = type,
+                        enabled = m.optBoolean("enabled", fb.enabled),
+                        number = m.optString("number"),
+                        accountType = m.optString("accountType").ifBlank { fb.accountType },
+                        instructions = m.optString("instructions").ifBlank { fb.instructions },
+                    )
+                }
+                PaymentMethodsBundle(
+                    bkash = decodeM("bkash", PaymentMethodType.BKASH, def.bkash),
+                    nagad = decodeM("nagad", PaymentMethodType.NAGAD, def.nagad),
+                    rocket = decodeM("rocket", PaymentMethodType.ROCKET, def.rocket),
+                    generalNote = pm.optString("generalNote").ifBlank { def.generalNote },
+                )
+            },
+            joinPrompt = run {
+                val jp = o.optJSONObject("joinPrompt") ?: return@run SocialJoinPromptConfig()
+                val def = SocialJoinPromptConfig()
+                SocialJoinPromptConfig(
+                    enabled = jp.optBoolean("enabled", false),
+                    title = jp.optString("title").ifBlank { def.title },
+                    body = jp.optString("body").ifBlank { def.body },
+                    ctaLabel = jp.optString("ctaLabel").ifBlank { def.ctaLabel },
+                    platform = jp.optString("platform").ifBlank { def.platform },
+                    intervalHours = jp.optInt("intervalHours", 72).coerceIn(1, 720),
+                    maxShows = jp.optInt("maxShows", 3).coerceIn(1, 50),
+                )
+            },
             lastSyncedMs = o.optLong("lastSyncedMs", 0L),
             fromCache = true,
         )

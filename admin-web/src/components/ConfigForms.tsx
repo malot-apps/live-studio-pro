@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Save } from 'lucide-react';
 import type {
   AdsConfig,
@@ -8,6 +8,7 @@ import type {
   BrandingConfig,
   DeveloperConfig,
   FeatureFlagsConfig,
+  JoinPromptConfig,
   MaintenanceConfig,
   SocialConfig,
   UpdatesConfig,
@@ -55,6 +56,8 @@ export function BrandingAndFlagsForm({
 }) {
   const [b, setB] = useState(branding);
   const [f, setF] = useState(features);
+  useEffect(() => { setB(branding); }, [branding]);
+  useEffect(() => { setF(features); }, [features]);
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -112,6 +115,7 @@ export function UpdatesForm({
   saving: boolean;
 }) {
   const [u, setU] = useState(updates);
+  useEffect(() => { setU(updates); }, [updates]);
 
   return (
     <div className="panel-card max-w-3xl space-y-4">
@@ -163,31 +167,82 @@ export function AdsForm({
   saving: boolean;
 }) {
   const [a, setA] = useState(ads);
+  useEffect(() => { setA(ads); }, [ads]);
   return (
-    <div className="panel-card max-w-2xl space-y-4">
-      <h2 className="text-lg font-semibold">Monetization & Ads Manager</h2>
+    <div className="panel-card max-w-3xl space-y-4">
+      <h2 className="text-lg font-semibold">Monetization & Dual-Network Mediation</h2>
       <p className="text-xs text-slate-400">
-        All ad placements are unconditionally suppressed inside the Android app while broadcasting or recording is active.
+        Unity Ads and Start.io support automatic primary → fallback failover. Banners show ONLY on non-streaming screens (Dashboard, Analytics, Settings), and ALL ads are suppressed while live, recording, on the Premium page, or for active subscribers.
       </p>
-      <Toggle label="Master Ads Switch" description="Turns all Banner, Native, and Interstitial placements ON/OFF remotely." checked={a.enabled} onChange={(v) => setA({ ...a, enabled: v })} />
-      <Toggle label="Test Mode" description="Serve safe test/preview slots before linking production fill." checked={a.testMode} onChange={(v) => setA({ ...a, testMode: v })} />
-      <div className="grid gap-3 sm:grid-cols-3">
+      <Toggle label="Master Ads Switch" description="Turns all Banner, Native, Interstitial, and Rewarded placements ON/OFF remotely." checked={a.enabled} onChange={(v) => setA({ ...a, enabled: v })} />
+      <Toggle label="Test Mode" description="Serve safe test slots before enabling live production fill." checked={a.testMode} onChange={(v) => setA({ ...a, testMode: v })} />
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Toggle label="Banner" checked={a.bannerEnabled} onChange={(v) => setA({ ...a, bannerEnabled: v })} />
         <Toggle label="Native" checked={a.nativeEnabled} onChange={(v) => setA({ ...a, nativeEnabled: v })} />
         <Toggle label="Interstitial" checked={a.interstitialEnabled} onChange={(v) => setA({ ...a, interstitialEnabled: v })} />
+        <Toggle label="Rewarded" checked={a.rewardedEnabled} onChange={(v) => setA({ ...a, rewardedEnabled: v })} />
       </div>
+
       <div className="grid gap-4 sm:grid-cols-2">
         <div>
-          <label className="mb-1 block text-xs text-slate-400">Interstitial Min Interval (sec)</label>
+          <label className="mb-1 block text-xs text-slate-400">Primary Ad Network</label>
+          <select
+            className="input-field"
+            value={a.primaryNetwork}
+            onChange={(e) => setA({ ...a, primaryNetwork: e.target.value as 'unity_ads' | 'start_io' })}
+          >
+            <option value="unity_ads">Unity Ads (Primary)</option>
+            <option value="start_io">Start.io (Primary)</option>
+          </select>
+        </div>
+        <Toggle
+          label="Automatic Fallback"
+          description="Fail over to the secondary network if primary init/fill fails."
+          checked={a.fallbackEnabled}
+          onChange={(v) => setA({ ...a, fallbackEnabled: v })}
+        />
+      </div>
+
+      <div className="rounded-xl border border-console-border bg-obsidian p-4 space-y-3">
+        <div className="text-sm font-semibold text-slate-100">Unity Ads Configuration</div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Unity Game ID (Android)</label>
+            <input className="input-field font-mono" placeholder="e.g. 5712345" value={a.unityGameId} onChange={(e) => setA({ ...a, unityGameId: e.target.value })} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Banner Ad Unit ID</label>
+            <input className="input-field font-mono" placeholder="Banner_Android" value={a.unityBannerUnitId} onChange={(e) => setA({ ...a, unityBannerUnitId: e.target.value })} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Interstitial Ad Unit ID</label>
+            <input className="input-field font-mono" placeholder="Interstitial_Android" value={a.unityInterstitialUnitId} onChange={(e) => setA({ ...a, unityInterstitialUnitId: e.target.value })} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Rewarded Ad Unit ID</label>
+            <input className="input-field font-mono" placeholder="Rewarded_Android" value={a.unityRewardedUnitId} onChange={(e) => setA({ ...a, unityRewardedUnitId: e.target.value })} />
+          </div>
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        <div>
+          <label className="mb-1 block text-xs text-slate-400">Start.io App ID</label>
+          <input className="input-field font-mono" value={a.startIoAppId} onChange={(e) => setA({ ...a, startIoAppId: e.target.value })} />
+        </div>
+        <div>
+          <label className="mb-1 block text-xs text-slate-400">Interstitial Cap (sec)</label>
           <input type="number" min={30} max={86400} className="input-field" value={a.interstitialMinIntervalSec} onChange={(e) => setA({ ...a, interstitialMinIntervalSec: Number(e.target.value) })} />
         </div>
         <div>
-          <label className="mb-1 block text-xs text-slate-400">Start.io App ID (Optional)</label>
-          <input className="input-field font-mono" value={a.startIoAppId} onChange={(e) => setA({ ...a, startIoAppId: e.target.value })} />
+          <label className="mb-1 block text-xs text-slate-400">Rewarded Ad-Free (min)</label>
+          <input type="number" min={5} max={1440} className="input-field" value={a.rewardedAdFreeMinutes} onChange={(e) => setA({ ...a, rewardedAdFreeMinutes: Number(e.target.value) })} />
         </div>
       </div>
+
       <button disabled={saving} onClick={() => onSave(a)} className="btn-primary">
-        <Save className="h-4 w-4" /> Save Ads Config
+        <Save className="h-4 w-4" /> Save Ads Mediation Config
       </button>
     </div>
   );
@@ -208,6 +263,8 @@ export function AnnouncementsAndMaintenanceForm({
 }) {
   const [ann, setAnn] = useState(announcement);
   const [mnt, setMnt] = useState(maintenance);
+  useEffect(() => { setAnn(announcement); }, [announcement]);
+  useEffect(() => { setMnt(maintenance); }, [maintenance]);
 
   return (
     <div className="grid gap-6 lg:grid-cols-2">
@@ -247,46 +304,93 @@ export function AnnouncementsAndMaintenanceForm({
 export function DeveloperAndSocialForm({
   developer,
   social,
+  joinPrompt,
   onSaveDeveloper,
   onSaveSocial,
+  onSaveJoinPrompt,
   saving,
 }: {
   developer: DeveloperConfig;
   social: SocialConfig;
+  joinPrompt: JoinPromptConfig;
   onSaveDeveloper: (d: DeveloperConfig) => Promise<void>;
   onSaveSocial: (s: SocialConfig) => Promise<void>;
+  onSaveJoinPrompt: (j: JoinPromptConfig) => Promise<void>;
   saving: boolean;
 }) {
   const [d, setD] = useState(developer);
   const [s, setS] = useState(social);
+  const [j, setJ] = useState(joinPrompt);
+  useEffect(() => { setD(developer); }, [developer]);
+  useEffect(() => { setS(social); }, [social]);
+  useEffect(() => { setJ(joinPrompt); }, [joinPrompt]);
 
   return (
-    <div className="grid gap-6 lg:grid-cols-2">
-      <div className="panel-card space-y-3">
-        <h2 className="text-lg font-semibold">Developer Profile</h2>
-        <input className="input-field" placeholder="Name" value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} />
-        <input className="input-field" placeholder="Role / Title" value={d.role} onChange={(e) => setD({ ...d, role: e.target.value })} />
-        <input className="input-field" placeholder="Photo URL (https://...)" value={d.photoUrl} onChange={(e) => setD({ ...d, photoUrl: e.target.value })} />
-        <textarea rows={3} className="input-field" placeholder="Bio" value={d.bio} onChange={(e) => setD({ ...d, bio: e.target.value })} />
-        <div className="grid gap-3 sm:grid-cols-2">
-          <input className="input-field" placeholder="Email" value={d.email} onChange={(e) => setD({ ...d, email: e.target.value })} />
-          <input className="input-field" placeholder="Phone" value={d.phone} onChange={(e) => setD({ ...d, phone: e.target.value })} />
+    <div className="space-y-6">
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className="panel-card space-y-3">
+          <h2 className="text-lg font-semibold">Developer Profile</h2>
+          <input className="input-field" placeholder="Name" value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} />
+          <input className="input-field" placeholder="Role / Title" value={d.role} onChange={(e) => setD({ ...d, role: e.target.value })} />
+          <input className="input-field" placeholder="Photo URL (https://...)" value={d.photoUrl} onChange={(e) => setD({ ...d, photoUrl: e.target.value })} />
+          <textarea rows={3} className="input-field" placeholder="Bio" value={d.bio} onChange={(e) => setD({ ...d, bio: e.target.value })} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <input className="input-field" placeholder="Email" value={d.email} onChange={(e) => setD({ ...d, email: e.target.value })} />
+            <input className="input-field" placeholder="Phone" value={d.phone} onChange={(e) => setD({ ...d, phone: e.target.value })} />
+          </div>
+          <button disabled={saving} onClick={() => onSaveDeveloper(d)} className="btn-primary w-full">
+            <Save className="h-4 w-4" /> Save Profile
+          </button>
         </div>
-        <button disabled={saving} onClick={() => onSaveDeveloper(d)} className="btn-primary w-full">
-          <Save className="h-4 w-4" /> Save Profile
-        </button>
+
+        <div className="panel-card space-y-3">
+          <h2 className="text-lg font-semibold">Social & Community Links (HTTPS)</h2>
+          {(['facebook', 'youtube', 'telegram', 'whatsapp', 'website', 'github'] as const).map((k) => (
+            <div key={k}>
+              <label className="mb-1 block text-xs capitalize text-slate-400">{k}</label>
+              <input className="input-field" placeholder={`https://${k}.com/...`} value={s[k]} onChange={(e) => setS({ ...s, [k]: e.target.value })} />
+            </div>
+          ))}
+          <button disabled={saving} onClick={() => onSaveSocial(s)} className="btn-primary w-full">
+            <Save className="h-4 w-4" /> Save Social Links
+          </button>
+        </div>
       </div>
 
-      <div className="panel-card space-y-3">
-        <h2 className="text-lg font-semibold">Social & Community Links (HTTPS)</h2>
-        {(['facebook', 'youtube', 'telegram', 'whatsapp', 'website', 'github'] as const).map((k) => (
-          <div key={k}>
-            <label className="mb-1 block text-xs capitalize text-slate-400">{k}</label>
-            <input className="input-field" placeholder={`https://${k}.com/...`} value={s[k]} onChange={(e) => setS({ ...s, [k]: e.target.value })} />
+      <div className="panel-card max-w-3xl space-y-4">
+        <h2 className="text-lg font-semibold">Dismissible Community Join Prompt</h2>
+        <p className="text-xs text-slate-400">
+          Appears only when idle, frequency-limited, and always includes &quot;Later&quot; and &quot;Don&apos;t ask&quot; buttons. Never interrupts broadcasts or requires joining.
+        </p>
+        <Toggle label="Enable Join Prompt" checked={j.enabled} onChange={(v) => setJ({ ...j, enabled: v })} />
+        <div className="grid gap-3 sm:grid-cols-2">
+          <input className="input-field" placeholder="Dialog Title" value={j.title} onChange={(e) => setJ({ ...j, title: e.target.value })} />
+          <input className="input-field" placeholder="CTA Label (e.g. Join Now)" value={j.ctaLabel} onChange={(e) => setJ({ ...j, ctaLabel: e.target.value })} />
+        </div>
+        <textarea rows={2} className="input-field" placeholder="Message body" value={j.body} onChange={(e) => setJ({ ...j, body: e.target.value })} />
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Target Platform</label>
+            <select className="input-field" value={j.platform} onChange={(e) => setJ({ ...j, platform: e.target.value as JoinPromptConfig['platform'] })}>
+              <option value="telegram">Telegram</option>
+              <option value="whatsapp">WhatsApp</option>
+              <option value="youtube">YouTube</option>
+              <option value="facebook">Facebook</option>
+              <option value="website">Website</option>
+              <option value="github">GitHub</option>
+            </select>
           </div>
-        ))}
-        <button disabled={saving} onClick={() => onSaveSocial(s)} className="btn-primary w-full">
-          <Save className="h-4 w-4" /> Save Social Links
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Min Interval (hours)</label>
+            <input type="number" min={1} max={720} className="input-field" value={j.intervalHours} onChange={(e) => setJ({ ...j, intervalHours: Number(e.target.value) })} />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs text-slate-400">Max Lifetime Shows</label>
+            <input type="number" min={1} max={50} className="input-field" value={j.maxShows} onChange={(e) => setJ({ ...j, maxShows: Number(e.target.value) })} />
+          </div>
+        </div>
+        <button disabled={saving} onClick={() => onSaveJoinPrompt(j)} className="btn-primary">
+          <Save className="h-4 w-4" /> Save Join Prompt
         </button>
       </div>
     </div>

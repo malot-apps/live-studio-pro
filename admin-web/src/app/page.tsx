@@ -18,9 +18,11 @@ import {
 import {
   Activity,
   Bell,
+  CreditCard,
   Download,
   LayoutDashboard,
   LogOut,
+  Package,
   Palette,
   Radio,
   ScrollText,
@@ -46,9 +48,14 @@ import type {
   BrandingConfig,
   CrashRow,
   DeveloperConfig,
+  EntitlementRow,
   FeatureFlagsConfig,
   InstallationRow,
+  JoinPromptConfig,
   MaintenanceConfig,
+  PaymentMethodsDoc,
+  PaymentRequestRow,
+  PremiumPackageRow,
   PushNotificationRow,
   SessionRow,
   SocialConfig,
@@ -70,13 +77,99 @@ import {
   SupportCenterTab,
 } from '@/components/OperationsTabs';
 import { FcmPushPanel } from '@/components/FcmPushPanel';
+import { PackagesAndPaymentsForm, PaymentRequestsTab } from '@/components/MonetizationAdminTabs';
+
+const DEFAULT_ADS: AdsConfig = {
+  enabled: false,
+  bannerEnabled: true,
+  nativeEnabled: true,
+  interstitialEnabled: false,
+  rewardedEnabled: true,
+  testMode: true,
+  interstitialMinIntervalSec: 180,
+  rewardedAdFreeMinutes: 60,
+  primaryNetwork: 'unity_ads',
+  fallbackEnabled: true,
+  unityGameId: '',
+  unityBannerUnitId: 'Banner_Android',
+  unityInterstitialUnitId: 'Interstitial_Android',
+  unityRewardedUnitId: 'Rewarded_Android',
+  startIoAppId: '',
+};
+
+const DEFAULT_PACKAGES: PremiumPackageRow[] = [
+  {
+    id: 'starter_7d',
+    name: 'Weekly Ad-Free',
+    tagline: 'Try distraction-free broadcasting',
+    priceBdt: 49,
+    priceUsd: 0.5,
+    durationDays: 7,
+    features: ['Remove all banner & interstitial ads', 'All Pro accent themes', 'Priority support badge'],
+    removeAds: true,
+    unlockMultiDest: false,
+    unlockProThemes: true,
+    prioritySupport: false,
+    popular: false,
+    enabled: true,
+  },
+  {
+    id: 'pro_30d',
+    name: 'Studio Pro Monthly',
+    tagline: 'Most popular for active creators',
+    priceBdt: 149,
+    priceUsd: 1.49,
+    durationDays: 30,
+    features: ['Remove all banner, native & interstitial ads', 'Unlimited multi-destination RTMP targets', 'All Pro studio accent themes', 'Priority in-app support'],
+    removeAds: true,
+    unlockMultiDest: true,
+    unlockProThemes: true,
+    prioritySupport: true,
+    popular: true,
+    enabled: true,
+  },
+  {
+    id: 'pro_365d',
+    name: 'Creator Annual',
+    tagline: 'Best value — save over 35%',
+    priceBdt: 1199,
+    priceUsd: 10.99,
+    durationDays: 365,
+    features: ['365 days completely ad-free', 'Unlimited multi-destination RTMP targets', 'All Pro studio accent themes', 'Priority support & early feature access'],
+    removeAds: true,
+    unlockMultiDest: true,
+    unlockProThemes: true,
+    prioritySupport: true,
+    popular: false,
+    enabled: true,
+  },
+];
+
+const DEFAULT_PAYMENT_METHODS: PaymentMethodsDoc = {
+  bkash: { enabled: true, number: '', accountType: 'Personal', instructions: 'Open bKash → Send Money → Copy TrxID.' },
+  nagad: { enabled: true, number: '', accountType: 'Personal', instructions: 'Open Nagad → Send Money → Copy TrxID.' },
+  rocket: { enabled: true, number: '', accountType: 'Personal', instructions: 'Open Rocket → Send Money → Copy TrxID.' },
+  generalNote: 'Payments are manually verified by an admin. Approved packages activate automatically for the exact duration.',
+};
+
+const DEFAULT_JOIN_PROMPT: JoinPromptConfig = {
+  enabled: false,
+  title: 'Join the Live Studio Pro Community',
+  body: 'Get broadcast tips, update notes, and fast help from fellow mobile creators.',
+  ctaLabel: 'Join Now',
+  platform: 'telegram',
+  intervalHours: 72,
+  maxShows: 3,
+};
 
 const NAV_ITEMS: { id: AdminTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'analytics', label: 'Analytics & Crashes', icon: TrendingUp },
   { id: 'branding', label: 'Branding & Flags', icon: Palette },
   { id: 'updates', label: 'Update Manager', icon: Download },
-  { id: 'ads', label: 'Ads Manager', icon: Activity },
+  { id: 'ads', label: 'Ads Mediation', icon: Activity },
+  { id: 'packages', label: 'Packages & Pay Info', icon: Package },
+  { id: 'payments', label: 'Payment Requests', icon: CreditCard },
   { id: 'announcements', label: 'Alerts & Maintenance', icon: Bell },
   { id: 'developer', label: 'Developer & Social', icon: UserCircle },
   { id: 'support', label: 'Support Center', icon: Headphones },
@@ -94,7 +187,10 @@ export default function AdminDashboardPage() {
   const [branding, setBranding] = useState<BrandingConfig>({ appName: 'Live Studio Pro', tagline: 'Pro Mobile Broadcast Platform', logoUrl: '', accentTheme: 'obsidian_cyan' });
   const [features, setFeatures] = useState<FeatureFlagsConfig>({ multiDestinationEnabled: true, autoUpdaterEnabled: true, cloudSyncEnabled: true, audioDspEnabled: true, bengaliEnabled: true, supportCenterEnabled: true });
   const [updates, setUpdates] = useState<UpdatesConfig>({ latestVersionCode: 300, latestVersionName: '3.0.0', changelog: '', apkUrl: 'https://github.com/malot-apps/live-studio-pro/releases/latest/download/LiveStudioPro.apk', sha256: '', forceUpdate: false, minSupportedVersionCode: 1 });
-  const [ads, setAds] = useState<AdsConfig>({ enabled: false, bannerEnabled: true, nativeEnabled: true, interstitialEnabled: false, testMode: true, interstitialMinIntervalSec: 180, startIoAppId: '' });
+  const [ads, setAds] = useState<AdsConfig>(DEFAULT_ADS);
+  const [packages, setPackages] = useState<PremiumPackageRow[]>(DEFAULT_PACKAGES);
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodsDoc>(DEFAULT_PAYMENT_METHODS);
+  const [joinPrompt, setJoinPrompt] = useState<JoinPromptConfig>(DEFAULT_JOIN_PROMPT);
   const [maintenance, setMaintenance] = useState<MaintenanceConfig>({ enabled: false, title: 'Scheduled Maintenance', message: '', eta: '' });
   const [announcement, setAnnouncement] = useState<AnnouncementConfig>({ enabled: false, title: '', body: '', actionLabel: '', actionUrl: '', level: 'info' });
   const [developer, setDeveloper] = useState<DeveloperConfig>({ name: 'Malot Apps', role: 'Lead Engineer', photoUrl: '', bio: '', email: ADMIN_BOOTSTRAP_EMAIL, phone: '' });
@@ -107,6 +203,8 @@ export default function AdminDashboardPage() {
   const [admins, setAdmins] = useState<AdminUserRow[]>([]);
   const [logs, setLogs] = useState<AdminLogRow[]>([]);
   const [pushHistory, setPushHistory] = useState<PushNotificationRow[]>([]);
+  const [paymentRequests, setPaymentRequests] = useState<PaymentRequestRow[]>([]);
+  const [entitlements, setEntitlements] = useState<EntitlementRow[]>([]);
 
   useEffect(() => {
     if (!auth) {
@@ -129,7 +227,13 @@ export default function AdminDashboardPage() {
       setBranding(await readDoc('branding', branding));
       setFeatures(await readDoc('features', features));
       setUpdates(await readDoc('updates', updates));
-      setAds(await readDoc('ads', ads));
+      setAds(await readDoc('ads', DEFAULT_ADS));
+      const pkgSnap = await getDoc(doc(db, 'config', 'packages'));
+      if (pkgSnap.exists() && Array.isArray(pkgSnap.data()?.items) && pkgSnap.data()!.items.length > 0) {
+        setPackages(pkgSnap.data()!.items as PremiumPackageRow[]);
+      }
+      setPaymentMethods(await readDoc('payments', DEFAULT_PAYMENT_METHODS));
+      setJoinPrompt(await readDoc('join_prompt', DEFAULT_JOIN_PROMPT));
       setMaintenance(await readDoc('maintenance', maintenance));
       setAnnouncement(await readDoc('announcements', announcement));
       setDeveloper(await readDoc('developer', developer));
@@ -245,6 +349,45 @@ export default function AdminDashboardPage() {
           };
         }),
       );
+
+      const paySnap = await getDocs(query(collection(db, 'payment_requests'), orderBy('createdAt', 'desc'), limit(150)));
+      setPaymentRequests(
+        paySnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            userId: x.userId || '',
+            userEmail: x.userEmail || '',
+            packageId: x.packageId || '',
+            packageName: x.packageName || '',
+            durationDays: x.durationDays || 0,
+            amountBdt: x.amountBdt || 0,
+            method: x.method || 'bkash',
+            senderNumber: x.senderNumber || '',
+            transactionId: x.transactionId || '',
+            note: x.note || '',
+            status: x.status || 'pending',
+            adminNote: x.adminNote || '',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+            reviewedAtMs: x.reviewedAt?.toMillis?.() || 0,
+            activatedExpiresAtMs: x.activatedExpiresAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const entSnap = await getDocs(query(collection(db, 'user_entitlements'), limit(200)));
+      setEntitlements(
+        entSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            userId: d.id,
+            active: Boolean(x.active),
+            packageName: x.packageName || '',
+            durationDays: x.durationDays || 0,
+            expiresAtMs: x.expiresAt?.toMillis?.() || 0,
+          };
+        }),
+      );
     } catch (e) {
       setStatusMsg(`Permission or fetch notice: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -324,7 +467,7 @@ export default function AdminDashboardPage() {
           <Radio className="h-6 w-6 text-cyan-signal" />
           <div>
             <div className="text-sm font-bold">Live Studio Pro</div>
-            <div className="text-xs text-slate-400">Admin v3.0</div>
+            <div className="text-xs text-slate-400">Admin v4.0</div>
           </div>
         </div>
         <nav className="flex flex-wrap gap-1 md:flex-col">
@@ -391,7 +534,24 @@ export default function AdminDashboardPage() {
           <AdsForm
             ads={ads}
             saving={saving}
-            onSave={(a) => writeConfig('ads', { ...a }, `Ads enabled=${a.enabled}, testMode=${a.testMode}`)}
+            onSave={(a) => writeConfig('ads', { ...a }, `Ads enabled=${a.enabled}, primary=${a.primaryNetwork}, fallback=${a.fallbackEnabled}, testMode=${a.testMode}`)}
+          />
+        )}
+        {tab === 'packages' && (
+          <PackagesAndPaymentsForm
+            packages={packages}
+            paymentMethods={paymentMethods}
+            saving={saving}
+            onSavePackages={(items) => writeConfig('packages', { items }, `Updated ${items.length} premium package(s)`)}
+            onSavePaymentMethods={(docVal) => writeConfig('payments', { ...docVal }, 'Updated bKash/Nagad/Rocket payment instructions')}
+          />
+        )}
+        {tab === 'payments' && (
+          <PaymentRequestsTab
+            requests={paymentRequests}
+            entitlements={entitlements}
+            getIdToken={() => user.getIdToken()}
+            onRefresh={loadAll}
           />
         )}
         {tab === 'announcements' && (
@@ -419,9 +579,11 @@ export default function AdminDashboardPage() {
           <DeveloperAndSocialForm
             developer={developer}
             social={social}
+            joinPrompt={joinPrompt}
             saving={saving}
             onSaveDeveloper={(d) => writeConfig('developer', { ...d }, `Updated developer profile (${d.name})`)}
             onSaveSocial={(s) => writeConfig('social', { ...s }, 'Updated social links')}
+            onSaveJoinPrompt={(j) => writeConfig('join_prompt', { ...j }, `Join prompt enabled=${j.enabled}, platform=${j.platform}`)}
           />
         )}
         {tab === 'support' && (

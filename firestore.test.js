@@ -296,3 +296,95 @@ test('push_notifications are admin-read only and forbid client-side writes', asy
   await assertFails(aliceDb.doc('push_notifications/pn_1').delete());
   await assertSucceeds(admDb.doc('push_notifications/pn_1').delete());
 });
+
+test('payment_requests validate BD phone & trxId and block client approval/updates', async () => {
+  const aliceDb = testEnv.authenticatedContext('alice', { email: 'alice@example.com', email_verified: true }).firestore(DATABASE_ID);
+  const bobDb = testEnv.authenticatedContext('bob', { email: 'bob@example.com', email_verified: true }).firestore(DATABASE_ID);
+  const admDb = testEnv.authenticatedContext('admin-uid', { email: ADMIN_EMAIL, email_verified: true }).firestore(DATABASE_ID);
+  const now = new Date(Date.now() - 1000);
+
+  // Valid pending request succeeds
+  await assertSucceeds(
+    aliceDb.doc('payment_requests/pay_1').set({
+      userId: 'alice',
+      userEmail: 'alice@example.com',
+      packageId: 'pro_30d',
+      packageName: 'Studio Pro Monthly',
+      durationDays: 30,
+      amountBdt: 149,
+      method: 'bkash',
+      senderNumber: '01712345678',
+      transactionId: 'BKS9A23X7Q',
+      note: 'Monthly pro',
+      status: 'pending',
+      adminNote: '',
+      createdAt: now,
+    })
+  );
+
+  // Self-approved request denied
+  await assertFails(
+    aliceDb.doc('payment_requests/pay_evil').set({
+      userId: 'alice',
+      packageId: 'pro_30d',
+      packageName: 'Studio Pro Monthly',
+      durationDays: 30,
+      amountBdt: 149,
+      method: 'nagad',
+      senderNumber: '01812345678',
+      transactionId: 'NGD1234567',
+      status: 'approved',
+      createdAt: now,
+    })
+  );
+
+  // Invalid phone denied
+  await assertFails(
+    aliceDb.doc('payment_requests/pay_bad_phone').set({
+      userId: 'alice',
+      packageId: 'pro_30d',
+      packageName: 'Studio Pro Monthly',
+      durationDays: 30,
+      amountBdt: 149,
+      method: 'rocket',
+      senderNumber: '12345',
+      transactionId: 'RCK1234567',
+      status: 'pending',
+      createdAt: now,
+    })
+  );
+
+  // Cross-user read denied, owner & admin read allowed
+  await assertFails(bobDb.doc('payment_requests/pay_1').get());
+  await assertSucceeds(aliceDb.doc('payment_requests/pay_1').get());
+  await assertSucceeds(admDb.doc('payment_requests/pay_1').get());
+
+  // Even admin browser client cannot mutate payment_requests (must use server API transaction)
+  await assertFails(admDb.doc('payment_requests/pay_1').update({ status: 'approved' }));
+  await assertFails(aliceDb.doc('payment_requests/pay_1').delete());
+});
+
+test('user_entitlements are strictly server-write-only and owner/admin-read', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore(DATABASE_ID).doc('user_entitlements/alice').set({
+      userId: 'alice',
+      active: true,
+      packageId: 'pro_30d',
+      packageName: 'Studio Pro Monthly',
+      removeAds: true,
+      expiresAt: new Date(Date.now() + 86400_000),
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext('alice', { email: 'alice@example.com', email_verified: true }).firestore(DATABASE_ID);
+  const bobDb = testEnv.authenticatedContext('bob', { email: 'bob@example.com', email_verified: true }).firestore(DATABASE_ID);
+  const admDb = testEnv.authenticatedContext('admin-uid', { email: ADMIN_EMAIL, email_verified: true }).firestore(DATABASE_ID);
+
+  await assertSucceeds(aliceDb.doc('user_entitlements/alice').get());
+  await assertFails(bobDb.doc('user_entitlements/alice').get());
+  await assertSucceeds(admDb.doc('user_entitlements/alice').get());
+
+  // Neither owner nor admin client can forge or extend entitlement expiry directly
+  await assertFails(aliceDb.doc('user_entitlements/alice').update({ removeAds: true, expiresAt: new Date(Date.now() + 999999999) }));
+  await assertFails(admDb.doc('user_entitlements/alice').set({ active: true }));
+});

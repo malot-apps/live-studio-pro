@@ -120,8 +120,16 @@ data class RemoteAdsConfig(
     val bannerEnabled: Boolean = true,
     val nativeEnabled: Boolean = true,
     val interstitialEnabled: Boolean = false,
+    val rewardedEnabled: Boolean = true,
     val testMode: Boolean = true,
     val interstitialMinIntervalSec: Int = 180,
+    val rewardedAdFreeMinutes: Int = 60,
+    val primaryNetwork: String = AdNetworkType.UNITY_ADS.id, // unity_ads | start_io
+    val fallbackEnabled: Boolean = true,
+    val unityGameId: String = "",
+    val unityBannerUnitId: String = "Banner_Android",
+    val unityInterstitialUnitId: String = "Interstitial_Android",
+    val unityRewardedUnitId: String = "Rewarded_Android",
     val startIoAppId: String = "",
 )
 
@@ -183,6 +191,9 @@ data class RemoteConfigBundle(
     val developer: DeveloperProfile = DeveloperProfile(),
     val social: SocialLinks = SocialLinks(),
     val announcement: RemoteAnnouncement = RemoteAnnouncement(),
+    val packages: List<PremiumPackage> = PremiumPackage.defaults(),
+    val paymentMethods: PaymentMethodsBundle = PaymentMethodsBundle(),
+    val joinPrompt: SocialJoinPromptConfig = SocialJoinPromptConfig(),
     val lastSyncedMs: Long = 0L,
     val fromCache: Boolean = false,
 )

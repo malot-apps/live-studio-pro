@@ -4,6 +4,8 @@ export type AdminTab =
   | 'branding'
   | 'updates'
   | 'ads'
+  | 'packages'
+  | 'payments'
   | 'announcements'
   | 'developer'
   | 'support'
@@ -32,9 +34,84 @@ export interface AdsConfig {
   bannerEnabled: boolean;
   nativeEnabled: boolean;
   interstitialEnabled: boolean;
+  rewardedEnabled: boolean;
   testMode: boolean;
   interstitialMinIntervalSec: number;
+  rewardedAdFreeMinutes: number;
+  primaryNetwork: 'unity_ads' | 'start_io';
+  fallbackEnabled: boolean;
+  unityGameId: string;
+  unityBannerUnitId: string;
+  unityInterstitialUnitId: string;
+  unityRewardedUnitId: string;
   startIoAppId: string;
+}
+
+export interface PremiumPackageRow {
+  id: string;
+  name: string;
+  tagline: string;
+  priceBdt: number;
+  priceUsd: number;
+  durationDays: number;
+  features: string[];
+  removeAds: boolean;
+  unlockMultiDest: boolean;
+  unlockProThemes: boolean;
+  prioritySupport: boolean;
+  popular: boolean;
+  enabled: boolean;
+}
+
+export interface PaymentMethodCfg {
+  enabled: boolean;
+  number: string;
+  accountType: 'Personal' | 'Merchant' | 'Agent';
+  instructions: string;
+}
+
+export interface PaymentMethodsDoc {
+  bkash: PaymentMethodCfg;
+  nagad: PaymentMethodCfg;
+  rocket: PaymentMethodCfg;
+  generalNote: string;
+}
+
+export interface PaymentRequestRow {
+  id: string;
+  userId: string;
+  userEmail: string;
+  packageId: string;
+  packageName: string;
+  durationDays: number;
+  amountBdt: number;
+  method: 'bkash' | 'nagad' | 'rocket';
+  senderNumber: string;
+  transactionId: string;
+  note: string;
+  status: 'pending' | 'approved' | 'rejected';
+  adminNote: string;
+  createdAtMs: number;
+  reviewedAtMs: number;
+  activatedExpiresAtMs: number;
+}
+
+export interface EntitlementRow {
+  userId: string;
+  active: boolean;
+  packageName: string;
+  durationDays: number;
+  expiresAtMs: number;
+}
+
+export interface JoinPromptConfig {
+  enabled: boolean;
+  title: string;
+  body: string;
+  ctaLabel: string;
+  platform: 'telegram' | 'whatsapp' | 'youtube' | 'facebook' | 'website' | 'github';
+  intervalHours: number;
+  maxShows: number;
 }
 
 export interface MaintenanceConfig {

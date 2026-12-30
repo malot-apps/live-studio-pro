@@ -153,6 +153,49 @@
         "status": "sent | dry_run",
         "createdAt": "timestamp"
       }
+    },
+    "PaymentRequest": {
+      "path": "/payment_requests/{reqId}",
+      "description": "User-submitted bKash/Nagad/Rocket manual payment verification requests. Only server-side Admin SDK transactions may approve or reject.",
+      "readAccess": "owner or admin",
+      "writeAccess": "owner (create pending only); server-side Admin SDK (approve/reject transactionally)",
+      "fields": {
+        "userId": "string (auth.uid)",
+        "userEmail": "string",
+        "packageId": "string",
+        "packageName": "string",
+        "durationDays": "int",
+        "amountBdt": "int",
+        "method": "bkash | nagad | rocket",
+        "senderNumber": "string (BD mobile format)",
+        "transactionId": "string (uppercase alphanumeric 6-32 chars)",
+        "note": "string",
+        "status": "pending | approved | rejected",
+        "adminNote": "string",
+        "createdAt": "timestamp"
+      }
+    },
+    "UserEntitlement": {
+      "path": "/user_entitlements/{userId}",
+      "description": "Server-authoritative active premium subscription and expiry timestamp per user.",
+      "readAccess": "owner get or admin list/get",
+      "writeAccess": "server-side Firebase Admin SDK only",
+      "fields": {
+        "userId": "string",
+        "active": "boolean",
+        "packageId": "string",
+        "packageName": "string",
+        "removeAds": "boolean",
+        "unlockMultiDest": "boolean",
+        "unlockProThemes": "boolean",
+        "prioritySupport": "boolean",
+        "durationDays": "int",
+        "startedAt": "timestamp",
+        "expiresAt": "timestamp",
+        "lastRequestId": "string",
+        "transactionId": "string",
+        "updatedAt": "timestamp"
+      }
     }
   }
 }

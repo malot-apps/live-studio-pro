@@ -69,7 +69,10 @@ service cloud.firestore {
         'features',
         'developer',
         'social',
-        'announcements'
+        'announcements',
+        'packages',
+        'payments',
+        'join_prompt'
       ];
     }
 
@@ -90,13 +93,27 @@ service cloud.firestore {
               && (!('minSupportedVersionCode' in data) || (data.minSupportedVersionCode is int && data.minSupportedVersionCode >= 1))
            ))
         && (docId != 'ads' || (
-              data.keys().hasOnly(['enabled', 'bannerEnabled', 'nativeEnabled', 'interstitialEnabled', 'testMode', 'interstitialMinIntervalSec', 'startIoAppId', 'updatedAt', 'updatedBy'])
+              data.keys().hasOnly([
+                'enabled', 'bannerEnabled', 'nativeEnabled', 'interstitialEnabled',
+                'rewardedEnabled', 'testMode', 'interstitialMinIntervalSec',
+                'rewardedAdFreeMinutes', 'primaryNetwork', 'fallbackEnabled',
+                'unityGameId', 'unityBannerUnitId', 'unityInterstitialUnitId',
+                'unityRewardedUnitId', 'startIoAppId', 'updatedAt', 'updatedBy'
+              ])
               && data.enabled is bool
               && data.bannerEnabled is bool
               && data.nativeEnabled is bool
               && data.interstitialEnabled is bool
+              && (!('rewardedEnabled' in data) || data.rewardedEnabled is bool)
               && data.testMode is bool
               && data.interstitialMinIntervalSec is int && data.interstitialMinIntervalSec >= 30 && data.interstitialMinIntervalSec <= 86400
+              && (!('rewardedAdFreeMinutes' in data) || (data.rewardedAdFreeMinutes is int && data.rewardedAdFreeMinutes >= 5 && data.rewardedAdFreeMinutes <= 1440))
+              && (!('primaryNetwork' in data) || data.primaryNetwork in ['unity_ads', 'start_io'])
+              && (!('fallbackEnabled' in data) || data.fallbackEnabled is bool)
+              && isValidOptStr(data, 'unityGameId', 64)
+              && isValidOptStr(data, 'unityBannerUnitId', 80)
+              && isValidOptStr(data, 'unityInterstitialUnitId', 80)
+              && isValidOptStr(data, 'unityRewardedUnitId', 80)
               && isValidOptStr(data, 'startIoAppId', 64)
            ))
         && (docId != 'maintenance' || (
@@ -139,6 +156,28 @@ service cloud.firestore {
               && isValidOptStr(data, 'actionLabel', 60)
               && isValidOptUrl(data, 'actionUrl', 400)
               && (!('level' in data) || data.level in ['info', 'update', 'warning'])
+           ))
+        && (docId != 'packages' || (
+              data.keys().hasOnly(['items', 'updatedAt', 'updatedBy'])
+              && data.items is list
+              && data.items.size() <= 12
+           ))
+        && (docId != 'payments' || (
+              data.keys().hasOnly(['bkash', 'nagad', 'rocket', 'generalNote', 'updatedAt', 'updatedBy'])
+              && (!('bkash' in data) || data.bkash is map)
+              && (!('nagad' in data) || data.nagad is map)
+              && (!('rocket' in data) || data.rocket is map)
+              && isValidOptStr(data, 'generalNote', 600)
+           ))
+        && (docId != 'join_prompt' || (
+              data.keys().hasOnly(['enabled', 'title', 'body', 'ctaLabel', 'platform', 'intervalHours', 'maxShows', 'updatedAt', 'updatedBy'])
+              && data.enabled is bool
+              && isValidStr(data.title, 0, 120)
+              && isValidStr(data.body, 0, 400)
+              && isValidOptStr(data, 'ctaLabel', 40)
+              && (!('platform' in data) || data.platform in ['telegram', 'whatsapp', 'youtube', 'facebook', 'website', 'github'])
+              && (!('intervalHours' in data) || (data.intervalHours is int && data.intervalHours >= 1 && data.intervalHours <= 720))
+              && (!('maxShows' in data) || (data.maxShows is int && data.maxShows >= 1 && data.maxShows <= 50))
            ));
     }
 
@@ -245,6 +284,32 @@ service cloud.firestore {
         && isValidTimestamp(data.createdAt);
     }
 
+    function isValidNewPaymentRequest(data) {
+      return data.keys().hasOnly([
+          'userId', 'userEmail', 'packageId', 'packageName', 'durationDays',
+          'amountBdt', 'method', 'senderNumber', 'transactionId', 'note',
+          'status', 'adminNote', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'userId', 'packageId', 'packageName', 'durationDays',
+          'amountBdt', 'method', 'senderNumber', 'transactionId',
+          'status', 'createdAt'
+        ])
+        && data.userId == request.auth.uid
+        && isValidOptStr(data, 'userEmail', 180)
+        && isValidStr(data.packageId, 1, 64)
+        && isValidStr(data.packageName, 1, 80)
+        && data.durationDays is int && data.durationDays >= 1 && data.durationDays <= 3650
+        && data.amountBdt is int && data.amountBdt >= 1 && data.amountBdt <= 500000
+        && data.method in ['bkash', 'nagad', 'rocket']
+        && data.senderNumber is string && data.senderNumber.matches('^(\\+?88)?01[3-9][0-9]{8}$')
+        && data.transactionId is string && data.transactionId.matches('^[A-Z0-9]{6,32}$')
+        && isValidOptStr(data, 'note', 300)
+        && data.status == 'pending'
+        && (!('adminNote' in data) || data.adminNote == '')
+        && isValidTimestamp(data.createdAt);
+    }
+
     // Public non-PII remote config docs (no list for non-admins)
     match /config/{docId} {
       allow get: if isAllowedConfigDoc(docId);
@@ -333,6 +398,21 @@ service cloud.firestore {
       allow get, list: if isAdmin();
       allow create, update: if false;
       allow delete: if isSuperAdmin();
+    }
+
+    // Manual bKash/Nagad/Rocket payment requests (owner create pending; server approves/rejects atomically)
+    match /payment_requests/{reqId} {
+      allow get: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(reqId) && isValidNewPaymentRequest(incoming());
+      allow update, delete: if false;
+    }
+
+    // Server-authoritative premium entitlements (prevents client clock/expiry tampering)
+    match /user_entitlements/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
     }
 
     // Default deny catch-all

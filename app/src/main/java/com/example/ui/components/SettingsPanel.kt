@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewCompact
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,11 +77,13 @@ import com.example.ads.StudioNativeAdCard
 import com.example.model.AppLanguage
 import com.example.model.AudioDspSettings
 import com.example.model.MultiDestStatus
+import com.example.model.AdNetworkDiagnostics
 import com.example.model.RemoteAdsConfig
 import com.example.model.RtmpDestination
 import com.example.model.ScenePresetItem
 import com.example.model.StorageBreakdown
 import com.example.model.StudioAccentPreset
+import com.example.model.UserEntitlement
 import com.example.model.WorkspaceDensity
 import com.example.ui.theme.StudioTheme
 import com.example.util.StudioAdvisor
@@ -131,6 +134,10 @@ fun SettingsPanel(
     scenePresets: List<ScenePresetItem> = emptyList(),
     storageBreakdown: StorageBreakdown = StorageBreakdown(),
     adsConfig: RemoteAdsConfig = RemoteAdsConfig(),
+    adDiagnostics: AdNetworkDiagnostics = AdNetworkDiagnostics(),
+    entitlement: UserEntitlement = UserEntitlement(),
+    rewardedPassUntilMs: Long = 0L,
+    canOfferRewardedAd: Boolean = false,
     showNativeAd: Boolean = false,
     updateChecking: Boolean = false,
     onSetAppLanguage: (AppLanguage) -> Unit = {},
@@ -146,6 +153,8 @@ fun SettingsPanel(
     onCheckUpdates: () -> Unit = {},
     onSyncRemoteConfig: () -> Unit = {},
     onOpenSupport: () -> Unit = {},
+    onOpenPremium: () -> Unit = {},
+    onWatchRewardedAd: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val p = StudioTheme.palette
@@ -816,12 +825,70 @@ fun SettingsPanel(
             }
         }
 
-        // v3.0: Broadcast-safe Native Ad Slot (strictly suppressed when live/recording)
+        // v4.0: Remove Ads / Premium & Ad Mediation Status
+        item {
+            val nowMs = System.currentTimeMillis()
+            val isPro = entitlement.isActiveAt(nowMs)
+            val hasRewardedPass = rewardedPassUntilMs > nowMs
+            StudioCard {
+                PlatformSectionHeader(
+                    title = "REMOVE ADS & PREMIUM",
+                    subtitle = when {
+                        isPro -> "${entitlement.packageName.ifBlank { "Premium" }} • ${entitlement.remainingLabel(nowMs)}"
+                        hasRewardedPass -> "Ad-free pass active (${((rewardedPassUntilMs - nowMs) / 60_000L).coerceAtLeast(1L)}m left)"
+                        else -> "bKash • Nagad • Rocket • Instant admin verification"
+                    },
+                    icon = Icons.Rounded.WorkspacePremium,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onOpenPremium,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_open_premium_btn"),
+                    ) {
+                        Text(if (isPro) "Manage Plan" else "Go Premium", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (canOfferRewardedAd && !isPro) {
+                        OutlinedButton(
+                            onClick = onWatchRewardedAd,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_rewarded_ad_btn"),
+                        ) {
+                            Text("Free Pass Ad", color = p.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (adsConfig.enabled) {
+                    val activeNet = adDiagnostics.activeNetwork?.label ?: "None"
+                    Text(
+                        text = buildString {
+                            append("Ad Mediation: $activeNet")
+                            if (adDiagnostics.fallbackUsed) append(" (Fallback)")
+                            if (adsConfig.testMode) append(" • TEST MODE")
+                            if (adDiagnostics.lastError.isNotBlank()) append(" • ${adDiagnostics.lastError}")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (adDiagnostics.lastError.isNotBlank()) p.live else p.textMuted,
+                    )
+                }
+            }
+        }
+
+        // v3.0: Broadcast-safe Native Ad Slot (strictly suppressed when live/recording/premium)
         if (showNativeAd) {
             item {
                 StudioNativeAdCard(
                     config = adsConfig,
                     isVisible = true,
+                    diagnostics = adDiagnostics,
+                    onRemoveAdsClick = onOpenPremium,
                 )
             }
         }

@@ -60,6 +60,7 @@ jobs:
               -keypass android \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+            echo "::warning::Generated ephemeral debug.keystore — its SHA-1 changes per run, which breaks Google Sign-In and in-place APK upgrades unless KEYSTORE_BASE64/STORE_PASSWORD/KEY_PASSWORD secrets are set."
           fi
 
       - name: Run unit, RTMP loopback, FLV, H.264, v3.0 & Robolectric tests

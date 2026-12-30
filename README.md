@@ -257,9 +257,16 @@ The Admin Web Panel (**Alerts & Maintenance** tab) dispatches real FCM HTTP v1 t
 4. Redeploy `/admin-web/` and use **Dry-Run Mode** first to confirm FCM connectivity before sending live announcements or high-priority maintenance alerts.
 5. Push history is stored server-side in `/push_notifications` (admin-read only; client writes blocked by `firestore.rules`).
 
-### Enabling Live Start.io Ads (Optional Production Step)
-- The app ships with a modular `AdNetworkAdapter` (`AdManager.kt`) that defaults to safe test/house preview slots and never interrupts live broadcasts or recordings.
-- To serve live Start.io inventory, add `com.startapp:inapp-sdk` to `app/build.gradle.kts`, set your Start.io App ID via the Web Admin Panel (**Ads Manager**) or build secrets, and bind the Start.io SDK calls inside `ModularStartIoAdapter`.
+### Enabling Live Unity Ads & Start.io Mediation (Optional Production Step)
+- The app ships with a modular dual-network `AdManager` (`ModularUnityAdsAdapter` + `ModularStartIoAdapter`) supporting configurable primary/fallback order, test mode, and error diagnostics.
+- Banners appear **only** on non-streaming screens (`Dashboard`, `Analytics`, `Settings`), and all ads are unconditionally suppressed during live streams, recording, on the Premium/Payment screen, and for active subscribers or temporary rewarded-ad pass holders.
+- To serve live ad inventory, add `com.unity3d.ads:unity-ads` and/or `com.startapp:inapp-sdk` to `app/build.gradle.kts`, bind their SDK calls inside the corresponding adapter, and configure your Game/App IDs and Ad Unit IDs in the Admin Web Panel (**Ads Mediation** tab).
+
+### Premium Packages, bKash/Nagad/Rocket & Server-Side Expiry
+- Manage plans and bKash/Nagad/Rocket wallet numbers & instructions in the Admin Web Panel (**Packages & Pay Info** tab).
+- Verify incoming requests in the **Payment Requests** tab. Approvals run inside a server-side Firestore transaction (`/api/payments/approve`) that blocks duplicate TrxID approvals, reads authoritative durations/benefits from `/config/packages`, and writes read-only `/user_entitlements/{userId}`.
+- Run **Run Expiry Sweep** (or trigger `POST /api/entitlements/expire` via a scheduled cron with an admin token) to expire elapsed server records. The Android client also auto-restores ads and free-tier limits immediately when `expiresAt` passes.
+- For **direct APK distribution**, manual mobile-banking verification works as configured; if you publish on **Google Play**, digital in-app feature unlocks normally require Google Play Billing.
 
 To generate `KEYSTORE_BASE64` locally without committing secrets:
 ```bash
