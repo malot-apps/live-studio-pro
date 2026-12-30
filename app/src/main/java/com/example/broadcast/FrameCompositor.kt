@@ -26,6 +26,7 @@ import kotlin.math.min
  */
 class FrameCompositor(private val context: Context) {
 
+    private val lock = Any()
     private var outBitmap: Bitmap? = null
     private var outCanvas: Canvas? = null
     private var pixelBuffer: IntArray = IntArray(0)
@@ -73,10 +74,10 @@ class FrameCompositor(private val context: Context) {
         pipLayout: PipLayout = PipLayout.NONE,
         pipScale: Float = 0.28f,
         frameTimeMs: Long = System.currentTimeMillis(),
-    ): Bitmap {
-        val target = outBitmap?.takeIf { it.width == width && it.height == height }
+    ): Bitmap = synchronized(lock) {
+        val target = outBitmap?.takeIf { !it.isRecycled && it.width == width && it.height == height }
             ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                outBitmap?.recycle()
+                outBitmap?.let { old -> if (!old.isRecycled) runCatching { old.recycle() } }
                 outBitmap = it
                 outCanvas = Canvas(it)
             }
@@ -473,16 +474,23 @@ class FrameCompositor(private val context: Context) {
         }.getOrNull()
     }
 
+    private fun clampByte(v: Int): Byte = when {
+        v <= 0 -> 0.toByte()
+        v >= 255 -> 255.toByte()
+        else -> v.toByte()
+    }
+
     /**
      * Converts an ARGB Bitmap to NV12 (semi-planar UV) or I420 (planar U then V) YUV420 bytes,
      * respecting hardware encoder stride and sliceHeight alignment.
+     * Optimized for 720p/1080p/4K by hoisting chroma subsampling out of the per-pixel branch.
      */
     fun bitmapToYuv420(
         bitmap: Bitmap,
         semiPlanar: Boolean,
         stride: Int = bitmap.width,
         sliceHeight: Int = bitmap.height,
-    ): ByteArray {
+    ): ByteArray = synchronized(lock) {
         val width = bitmap.width
         val height = bitmap.height
         val actualStride = max(stride, width)
@@ -495,63 +503,92 @@ class FrameCompositor(private val context: Context) {
         val yPlaneSize = actualStride * actualSlice
         val uvTotalSize = if (semiPlanar) actualStride * uvHeight else 2 * uvStride * uvHeight
         val requiredYuv = yPlaneSize + uvTotalSize
-        if (yuvBuffer.size != requiredYuv) yuvBuffer = ByteArray(requiredYuv)
+        if (yuvBuffer.size != requiredYuv) {
+            yuvBuffer = ByteArray(requiredYuv)
+            // Neutral chroma fill (128) ensures hardware stride/sliceHeight padding never turns green.
+            java.util.Arrays.fill(yuvBuffer, yPlaneSize, requiredYuv, 128.toByte())
+        }
 
-        bitmap.getPixels(pixelBuffer, 0, width, 0, 0, width, height)
+        val pixels = pixelBuffer
+        val yuv = yuvBuffer
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
         val uBase = yPlaneSize
         val vBase = yPlaneSize + uvStride * uvHeight
+        val evenHeight = height and 1.inv()
+        val evenWidth = width and 1.inv()
 
-        var p = 0
-        for (j in 0 until height) {
+        // Fast row-major Y pass + hoisted UV pass on even rows only (eliminates 75% of branches at 4K).
+        var j = 0
+        while (j < height) {
+            val pxRow = j * width
             val yRowOffset = j * actualStride
-            val uvRow = j shr 1
-            for (i in 0 until width) {
-                val c = pixelBuffer[p++]
+            var i = 0
+            while (i < width) {
+                val c = pixels[pxRow + i]
                 val r = (c shr 16) and 0xFF
                 val g = (c shr 8) and 0xFF
                 val b = c and 0xFF
-
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yuvBuffer[yRowOffset + i] = y.coerceIn(0, 255).toByte()
-
-                if ((j and 1) == 0 && (i and 1) == 0) {
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
-                    if (semiPlanar) {
-                        val uvIdx = uBase + uvRow * actualStride + i
-                        if (uvIdx + 1 < yuvBuffer.size) {
-                            yuvBuffer[uvIdx] = u.coerceIn(0, 255).toByte()
-                            yuvBuffer[uvIdx + 1] = v.coerceIn(0, 255).toByte()
+                yuv[yRowOffset + i] = clampByte(((66 * r + 129 * g + 25 * b + 128) shr 8) + 16)
+                i++
+            }
+            if ((j and 1) == 0 && j < evenHeight) {
+                val uvRow = j shr 1
+                if (semiPlanar) {
+                    val uvRowBase = uBase + uvRow * actualStride
+                    var uCol = 0
+                    while (uCol < evenWidth) {
+                        val c = pixels[pxRow + uCol]
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        val idx = uvRowBase + uCol
+                        if (idx + 1 < yuv.size) {
+                            yuv[idx] = clampByte(((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                            yuv[idx + 1] = clampByte(((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
                         }
-                    } else {
-                        val uvCol = i shr 1
-                        val uIdx = uBase + uvRow * uvStride + uvCol
-                        val vIdx = vBase + uvRow * uvStride + uvCol
-                        if (uIdx < yuvBuffer.size && vIdx < yuvBuffer.size) {
-                            yuvBuffer[uIdx] = u.coerceIn(0, 255).toByte()
-                            yuvBuffer[vIdx] = v.coerceIn(0, 255).toByte()
+                        uCol += 2
+                    }
+                } else {
+                    val uRowBase = uBase + uvRow * uvStride
+                    val vRowBase = vBase + uvRow * uvStride
+                    var uCol = 0
+                    while (uCol < evenWidth) {
+                        val c = pixels[pxRow + uCol]
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        val uvCol = uCol shr 1
+                        val uIdx = uRowBase + uvCol
+                        val vIdx = vRowBase + uvCol
+                        if (uIdx < yuv.size && vIdx < yuv.size) {
+                            yuv[uIdx] = clampByte(((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                            yuv[vIdx] = clampByte(((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
                         }
+                        uCol += 2
                     }
                 }
             }
+            j++
         }
-        return yuvBuffer
+        yuv
     }
 
     /**
      * Writes an ARGB Bitmap directly into MediaCodec's native YUV_420_888 input Image planes
-     * using each plane's exact rowStride and pixelStride. Returns total plane buffer span to queue.
+     * using each plane's exact rowStride and pixelStride. Guards against aliased backing buffers
+     * and returns the safe byte span to pass to MediaCodec.queueInputBuffer().
      */
     fun fillYuv420ImagePlanes(
         bitmap: Bitmap,
         image: android.media.Image,
-    ): Int {
+    ): Int = synchronized(lock) {
         val width = min(bitmap.width, image.width)
         val height = min(bitmap.height, image.height)
         val totalPixels = bitmap.width * bitmap.height
         if (pixelBuffer.size != totalPixels) pixelBuffer = IntArray(totalPixels)
-        bitmap.getPixels(pixelBuffer, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        val pixels = pixelBuffer
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
 
         val yPlane = image.planes[0]
         val uPlane = image.planes[1]
@@ -572,41 +609,63 @@ class FrameCompositor(private val context: Context) {
         val uLimit = uBuf.capacity()
         val vLimit = vBuf.capacity()
 
+        val evenWidth = width and 1.inv()
+        val evenHeight = height and 1.inv()
+        val bmpW = bitmap.width
+
         for (j in 0 until height) {
-            var p = j * bitmap.width
+            val pxRow = j * bmpW
             val yRowBase = j * yRowStride
-            val uvRow = j shr 1
-            val uRowBase = uvRow * uRowStride
-            val vRowBase = uvRow * vRowStride
-            for (i in 0 until width) {
-                val c = pixelBuffer[p++]
-                val r = (c shr 16) and 0xFF
-                val g = (c shr 8) and 0xFF
-                val b = c and 0xFF
+            if (yPixStride == 1 && yRowBase + width <= yLimit) {
+                for (i in 0 until width) {
+                    val c = pixels[pxRow + i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    yBuf.put(yRowBase + i, clampByte(((66 * r + 129 * g + 25 * b + 128) shr 8) + 16))
+                }
+            } else {
+                for (i in 0 until width) {
+                    val c = pixels[pxRow + i]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    val yIdx = yRowBase + i * yPixStride
+                    if (yIdx < yLimit) yBuf.put(yIdx, clampByte(((66 * r + 129 * g + 25 * b + 128) shr 8) + 16))
+                }
+            }
 
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                val yIdx = yRowBase + i * yPixStride
-                if (yIdx < yLimit) yBuf.put(yIdx, y.coerceIn(0, 255).toByte())
-
-                if ((j and 1) == 0 && (i and 1) == 0) {
-                    val uvCol = i shr 1
-                    val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                    val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+            if ((j and 1) == 0 && j < evenHeight) {
+                val uvRow = j shr 1
+                val uRowBase = uvRow * uRowStride
+                val vRowBase = uvRow * vRowStride
+                var uCol = 0
+                while (uCol < evenWidth) {
+                    val c = pixels[pxRow + uCol]
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    val uvCol = uCol shr 1
                     val uIdx = uRowBase + uvCol * uPixStride
                     val vIdx = vRowBase + uvCol * vPixStride
-                    if (uIdx < uLimit) uBuf.put(uIdx, u.coerceIn(0, 255).toByte())
-                    if (vIdx < vLimit) vBuf.put(vIdx, v.coerceIn(0, 255).toByte())
+                    if (uIdx < uLimit) uBuf.put(uIdx, clampByte(((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128))
+                    if (vIdx < vLimit) vBuf.put(vIdx, clampByte(((112 * r - 94 * g - 18 * b + 128) shr 8) + 128))
+                    uCol += 2
                 }
             }
         }
-        return yLimit + uLimit + vLimit
+        // On many hardware codecs Y/U/V share one backing ByteBuffer; avoid over-reporting capacity.
+        val ySpan = min(yRowStride * height, yLimit)
+        val uSpan = min(uRowStride * ((height + 1) / 2), uLimit)
+        val vSpan = min(vRowStride * ((height + 1) / 2), vLimit)
+        if (uBuf === yBuf || vBuf === yBuf) yLimit else ySpan + uSpan + vSpan
     }
 
-    fun release() {
-        outBitmap?.recycle()
+    fun release() = synchronized(lock) {
+        outBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
         outBitmap = null
         outCanvas = null
-        imageCache.values.forEach { runCatching { it.recycle() } }
+        imageCache.values.forEach { if (!it.isRecycled) runCatching { it.recycle() } }
         imageCache.clear()
         failedImageUris.clear()
     }

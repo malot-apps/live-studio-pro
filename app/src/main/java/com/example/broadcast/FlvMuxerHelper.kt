@@ -156,7 +156,9 @@ object FlvMuxerHelper {
         }
         if (filtered.isEmpty()) return null
 
-        val isKeyframe = hintKeyframe || detectedIdr
+        // Trust actual H.264 IDR NAL unit (type 5) — never falsely tag a non-IDR slice as FLV keyframe 0x17
+        // even if a hardware encoder sets BUFFER_FLAG_KEY_FRAME erroneously.
+        val isKeyframe = detectedIdr
         val out = ByteArrayOutputStream(annexBData.size + 32)
         out.write(if (isKeyframe) 0x17 else 0x27)
         out.write(0x01) // AVCPacketType=1 (AVC NALU)
@@ -213,18 +215,38 @@ object FlvMuxerHelper {
         return aacData
     }
 
-    fun buildAacSequenceHeader(audioSpecificConfig: ByteArray): ByteArray {
+    private fun buildAacHeaderByte(sampleRate: Int, channels: Int): Int {
+        // SoundFormat=AAC(10) << 4 | SoundRate | SoundSize=16-bit(1) << 1 | SoundType (0=mono, 1=stereo)
+        val rateBits = when {
+            sampleRate >= 44100 -> 3 // FLV max represents 44kHz (exact rate carried in AudioSpecificConfig)
+            sampleRate >= 22050 -> 2
+            sampleRate >= 11025 -> 1
+            else -> 0
+        }
+        val stereoBit = if (channels >= 2) 1 else 0
+        return (10 shl 4) or (rateBits shl 2) or (1 shl 1) or stereoBit
+    }
+
+    fun buildAacSequenceHeader(
+        audioSpecificConfig: ByteArray,
+        sampleRate: Int = 44100,
+        channels: Int = 2,
+    ): ByteArray {
         val out = ByteArrayOutputStream(2 + audioSpecificConfig.size)
-        out.write(0xAF) // SoundFormat=AAC(10), 44kHz(3), 16-bit(1), Stereo(1)
+        out.write(buildAacHeaderByte(sampleRate, channels))
         out.write(0x00) // AAC sequence header
         out.write(audioSpecificConfig)
         return out.toByteArray()
     }
 
-    fun buildAacRawTag(aacData: ByteArray): ByteArray {
+    fun buildAacRawTag(
+        aacData: ByteArray,
+        sampleRate: Int = 44100,
+        channels: Int = 2,
+    ): ByteArray {
         val raw = stripAdtsIfPresent(aacData)
         val out = ByteArrayOutputStream(2 + raw.size)
-        out.write(0xAF)
+        out.write(buildAacHeaderByte(sampleRate, channels))
         out.write(0x01) // AAC raw
         out.write(raw)
         return out.toByteArray()
@@ -359,25 +381,53 @@ object FlvMuxerHelper {
     }
 
     /**
+     * Strips H.264/HEVC emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00) to obtain raw RBSP.
+     */
+    private fun unescapeRbsp(nalu: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(nalu.size)
+        var zeros = 0
+        for (b in nalu) {
+            val v = b.toInt() and 0xFF
+            if (zeros >= 2 && v == 0x03) {
+                zeros = 0
+                continue
+            }
+            out.write(v)
+            zeros = if (v == 0) zeros + 1 else 0
+        }
+        return out.toByteArray()
+    }
+
+    /**
      * Builds an Enhanced-RTMP VideoPacket sequence start tag carrying ISO/IEC 14496-15
-     * HEVCDecoderConfigurationRecord with FourCC 'hvc1'.
+     * HEVCDecoderConfigurationRecord with FourCC 'hvc1'. Parses real profile/tier/level
+     * from the HEVC SPS RBSP when available, falling back to Main/Level 5.1 defaults only
+     * for truncated/minimal parameter sets.
      */
     fun buildHevcSequenceHeader(vps: ByteArray, sps: ByteArray, pps: ByteArray): ByteArray {
         require(vps.isNotEmpty() && sps.size >= 4 && pps.isNotEmpty()) {
             "Valid HEVC VPS, SPS, and PPS NALUs are required"
         }
+        val rbsp = unescapeRbsp(sps)
+        // After 2-byte NAL header + 1 byte (vps_id/max_sub_layers/nesting), profile_tier_level() starts at offset 3 (12 bytes total)
+        val hasPtl = rbsp.size >= 15
+        val profileSpaceTierIdc = if (hasPtl) rbsp[3].toInt() and 0xFF else 0x01
+        val compatFlags = if (hasPtl) rbsp.copyOfRange(4, 8) else byteArrayOf(0x60, 0x00, 0x00, 0x00)
+        val constraintFlags = if (hasPtl) rbsp.copyOfRange(8, 14) else byteArrayOf(0x90.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00)
+        val levelIdc = if (hasPtl) rbsp[14].toInt() and 0xFF else 0x99
+
         val out = ByteArrayOutputStream(64 + vps.size + sps.size + pps.size)
         // IsExHeader=1 (0x80) | FrameType=1 Keyframe (0x10) | PacketType=0 SequenceStart (0x00)
         out.write(0x90)
         // FourCC 'hvc1'
         out.write('h'.code); out.write('v'.code); out.write('c'.code); out.write('1'.code)
 
-        // Minimal compliant HEVCDecoderConfigurationRecord (23-byte header + 3 arrays)
+        // Compliant HEVCDecoderConfigurationRecord (23-byte header + 3 arrays)
         out.write(0x01) // configurationVersion
-        out.write(0x01) // general_profile_space=0, tier=0, profile_idc=1 (Main)
-        out.write(0x60); out.write(0x00); out.write(0x00); out.write(0x00) // profile_compatibility_flags
-        out.write(0x90); out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x00); out.write(0x00) // constraint_indicator_flags
-        out.write(0x99) // general_level_idc (Level 5.1 default for up to 4K)
+        out.write(profileSpaceTierIdc)
+        out.write(compatFlags)
+        out.write(constraintFlags)
+        out.write(levelIdc)
         out.write(0xF0); out.write(0x00) // min_spatial_segmentation_idc
         out.write(0xFC) // parallelismType
         out.write(0xFD) // chromaFormat = 4:2:0
@@ -420,7 +470,8 @@ object FlvMuxerHelper {
             }
         }
         if (filtered.isEmpty()) return null
-        val isKeyframe = hintKeyframe || detectedIrap
+        // Trust actual HEVC IRAP (BLA/IDR/CRA) NAL units — never falsely tag non-IRAP frames as keyframes.
+        val isKeyframe = detectedIrap
         val out = ByteArrayOutputStream(annexBData.size + 32)
         // IsExHeader=1 | FrameType (1=key, 2=inter) | PacketType=3 (CodedFramesX, zero CTS)
         out.write(if (isKeyframe) 0x93 else 0xA3)

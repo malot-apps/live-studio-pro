@@ -304,6 +304,8 @@ class LocalVideoEngine(
             mainHandler.removeCallbacks(frameCaptureRunnable)
             if (enabled) {
                 mainHandler.post(frameCaptureRunnable)
+            } else {
+                lastValidBitmap = null
             }
         }
     }
@@ -628,7 +630,7 @@ class LocalVideoEngine(
     private fun captureTextureFrame() {
         val view = attachedTextureView
         val bmp = if (view != null && view.isAvailable && view.width > 0 && view.height > 0) {
-            runCatching { view.getBitmap(view.width.coerceAtMost(1280), view.height.coerceAtMost(1280)) }.getOrNull()
+            runCatching { view.getBitmap(view.width.coerceAtMost(1920), view.height.coerceAtMost(1920)) }.getOrNull()
         } else {
             null
         }
@@ -636,8 +638,8 @@ class LocalVideoEngine(
             lastValidBitmap = bmp
             _previewBitmap.value = bmp
             onVideoFrame(bmp)
-        } else {
-            // Hold last valid frame during clip transitions to prevent black flash in H.264 stream
+        } else if (player?.isPlaying == true) {
+            // Hold last valid frame briefly ONLY while actively playing across clip transitions
             val held = lastValidBitmap
             if (held != null && !held.isRecycled) {
                 onVideoFrame(held)
@@ -795,15 +797,33 @@ private class PcmAudioTapProcessor(
             val pcmOut = ByteArray(outFrames * 4)
             val outWrap = ByteBuffer.wrap(pcmOut).order(ByteOrder.LITTLE_ENDIAN)
 
-            val ratio = sampleCount.toDouble() / outFrames.toDouble()
             val startPos = dup.position()
-            for (i in 0 until outFrames) {
-                val srcIdx = (i * ratio).roundToInt().coerceIn(0, sampleCount - 1)
-                val frameOffset = startPos + srcIdx * ch * 2
-                val left = dup.getShort(frameOffset)
-                val right = if (ch >= 2) dup.getShort(frameOffset + 2) else left
-                outWrap.putShort(left)
-                outWrap.putShort(right)
+            if (srcRate == targetSampleRate && ch == 2) {
+                // Fast zero-interpolation copy for native 44.1 kHz stereo
+                val copyBytes = sampleCount * 4
+                dup.get(pcmOut, 0, minOf(copyBytes, pcmOut.size))
+            } else {
+                val ratio = if (outFrames > 1 && sampleCount > 1) {
+                    (sampleCount - 1).toDouble() / (outFrames - 1).toDouble()
+                } else {
+                    0.0
+                }
+                for (i in 0 until outFrames) {
+                    val pos = i * ratio
+                    val idx0 = pos.toInt().coerceIn(0, sampleCount - 1)
+                    val idx1 = (idx0 + 1).coerceAtMost(sampleCount - 1)
+                    val frac = (pos - idx0).toFloat()
+                    val off0 = startPos + idx0 * ch * 2
+                    val off1 = startPos + idx1 * ch * 2
+                    val l0 = dup.getShort(off0).toFloat()
+                    val l1 = dup.getShort(off1).toFloat()
+                    val r0 = if (ch >= 2) dup.getShort(off0 + 2).toFloat() else l0
+                    val r1 = if (ch >= 2) dup.getShort(off1 + 2).toFloat() else l1
+                    val left = (l0 + (l1 - l0) * frac).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    val right = (r0 + (r1 - r0) * frac).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    outWrap.putShort(left)
+                    outWrap.putShort(right)
+                }
             }
             onStereo44kPcm(pcmOut)
         }

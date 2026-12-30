@@ -772,6 +772,9 @@ data class BroadcastDiagnostics(
     val connectionHealthLabel: String = "IDLE",
     val facebookVideoCaptureStatus: String = "idle",
     val facebookVideoCaptureDetail: String = "",
+    val sourceFrameAgeMs: Long = 0L,
+    val sourceFrameStale: Boolean = false,
+    val staleFramesDetected: Long = 0L,
 ) {
     /**
      * Explains concretely why Facebook Live Producer may show no video.
@@ -781,6 +784,8 @@ data class BroadcastDiagnostics(
             "RTMP/TLS socket failed before publish. Check endpoint, port 443, and network."
         publishStage == PublishStage.REJECTED ->
             "Facebook rejected publish command. Verify Stream Key is active and not expired."
+        sourceFrameStale ->
+            "Active video source frames are stale (${sourceFrameAgeMs}ms old). Encoding held to avoid publishing frozen/black frames."
         mediaStage == MediaStage.STALLED ->
             "No video packets transmitted in >5s. Network stalled or source stopped producing frames."
         activeSourceMode == "fb_embed" && facebookVideoCaptureStatus == "drm_protected" ->
@@ -1056,9 +1061,16 @@ data class FacebookVideoCaptureState(
     val methodLabel: String = "PixelCopy (Player Crop)",
     val statusDetail: String = "Isolated WebView player crop inactive",
     val lastError: String = "",
+    val lastFrameTimestampMs: Long = 0L,
+    val isVideoStalled: Boolean = false,
+    val isBuffering: Boolean = false,
+    val visibleRatio: Float = 0f,
 ) {
     val isCapturingLive: Boolean
         get() = status == FacebookVideoCaptureStatus.CAPTURING && framesCaptured > 0L
+
+    fun isCaptureFresh(nowMs: Long = System.currentTimeMillis(), maxAgeMs: Long = 3_000L): Boolean =
+        isCapturingLive && lastFrameTimestampMs > 0L && (nowMs - lastFrameTimestampMs) <= maxAgeMs
 
     val hasError: Boolean
         get() = status == FacebookVideoCaptureStatus.DRM_PROTECTED ||

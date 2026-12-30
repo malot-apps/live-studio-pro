@@ -139,6 +139,11 @@ class LiveBroadcastEngine(
     @Volatile
     private var lastAudioOutputFormat: MediaFormat? = null
 
+    private val sourceFrameLock = Any()
+    private val compositorLock = Any()
+    private val sourceGeneration = AtomicInteger(0)
+    private val staleFramesDetected = AtomicLong(0L)
+
     @Volatile
     private var latestCameraBitmap: Bitmap? = null
 
@@ -150,6 +155,24 @@ class LiveBroadcastEngine(
 
     @Volatile
     private var latestFacebookVideoBitmap: Bitmap? = null
+
+    @Volatile
+    private var lastCameraFrameAtMs: Long = 0L
+
+    @Volatile
+    private var lastLocalVideoFrameAtMs: Long = 0L
+
+    @Volatile
+    private var lastFacebookVideoFrameAtMs: Long = 0L
+
+    @Volatile
+    private var lastScreenFrameAtMs: Long = 0L
+
+    @Volatile
+    private var lastImageSetAtMs: Long = 0L
+
+    @Volatile
+    private var sourceSwitchedAtMs: Long = 0L
 
     @Volatile
     private var useCameraFrame: Boolean = false
@@ -258,8 +281,14 @@ class LiveBroadcastEngine(
     private var screenPixelScratch: IntArray = IntArray(0)
 
     fun setCameraFrame(bitmap: Bitmap?) {
-        latestCameraBitmap = bitmap
-        if (bitmap != null && !bitmap.isRecycled) {
+        val now = System.currentTimeMillis()
+        synchronized(sourceFrameLock) {
+            if (bitmap == null || bitmap.isRecycled) {
+                latestCameraBitmap = null
+                return
+            }
+            latestCameraBitmap = bitmap
+            lastCameraFrameAtMs = now
             cameraFramesCaptured.incrementAndGet()
             if (useCameraFrame) {
                 activeSourceWidth = bitmap.width
@@ -270,30 +299,64 @@ class LiveBroadcastEngine(
 
     fun setImageSourceUri(uriString: String?) {
         val bmp = uriString?.let { compositor.loadCachedBitmap(it) }
-        latestImageSourceBitmap = bmp
-        if (useImageFrame && bmp != null) {
-            activeSourceWidth = bmp.width
-            activeSourceHeight = bmp.height
+        val now = System.currentTimeMillis()
+        synchronized(sourceFrameLock) {
+            latestImageSourceBitmap = bmp
+            lastImageSetAtMs = if (bmp != null) now else 0L
+            if (useImageFrame && bmp != null) {
+                activeSourceWidth = bmp.width
+                activeSourceHeight = bmp.height
+            }
         }
     }
 
     fun setLocalVideoFrame(bitmap: Bitmap?) {
-        latestLocalVideoBitmap = bitmap
-        if (useLocalVideoFrame && bitmap != null && !bitmap.isRecycled) {
+        val now = System.currentTimeMillis()
+        synchronized(sourceFrameLock) {
+            if (!useLocalVideoFrame) return
+            if (bitmap == null || bitmap.isRecycled) {
+                latestLocalVideoBitmap = null
+                return
+            }
+            latestLocalVideoBitmap = bitmap
+            lastLocalVideoFrameAtMs = now
             activeSourceWidth = bitmap.width
             activeSourceHeight = bitmap.height
         }
     }
 
     fun setFacebookVideoOnlyFrame(bitmap: Bitmap?, sourceWidth: Int, sourceHeight: Int) {
-        if (bitmap == null || bitmap.isRecycled) {
-            latestFacebookVideoBitmap = null
-            return
+        val now = System.currentTimeMillis()
+        synchronized(sourceFrameLock) {
+            if (!useFacebookVideoOnlyFrame) return
+            if (bitmap == null || bitmap.isRecycled) {
+                recycleFacebookBitmapLocked()
+                return
+            }
+            // Copy into an engine-owned bitmap so PixelCopy buffer reuse/stop can never crash compositor.
+            val existing = latestFacebookVideoBitmap
+            val owned = if (existing != null && !existing.isRecycled &&
+                existing.width == bitmap.width && existing.height == bitmap.height && existing.isMutable
+            ) {
+                android.graphics.Canvas(existing).drawBitmap(bitmap, 0f, 0f, null)
+                existing
+            } else {
+                val copy = runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull() ?: return
+                recycleFacebookBitmapLocked()
+                latestFacebookVideoBitmap = copy
+                copy
+            }
+            lastFacebookVideoFrameAtMs = now
+            activeSourceWidth = if (sourceWidth > 0) sourceWidth else owned.width
+            activeSourceHeight = if (sourceHeight > 0) sourceHeight else owned.height
         }
-        latestFacebookVideoBitmap = bitmap
-        if (useFacebookVideoOnlyFrame) {
-            activeSourceWidth = if (sourceWidth > 0) sourceWidth else bitmap.width
-            activeSourceHeight = if (sourceHeight > 0) sourceHeight else bitmap.height
+    }
+
+    private fun recycleFacebookBitmapLocked() {
+        val old = latestFacebookVideoBitmap
+        latestFacebookVideoBitmap = null
+        if (old != null && !old.isRecycled) {
+            runCatching { old.recycle() }
         }
     }
 
@@ -302,9 +365,14 @@ class LiveBroadcastEngine(
         if (state.status == FacebookVideoCaptureStatus.DRM_PROTECTED ||
             state.status == FacebookVideoCaptureStatus.UNSUPPORTED ||
             state.status == FacebookVideoCaptureStatus.ERROR ||
-            state.status == FacebookVideoCaptureStatus.IDLE
+            state.status == FacebookVideoCaptureStatus.IDLE ||
+            state.status == FacebookVideoCaptureStatus.NO_VIDEO_FOUND ||
+            state.status == FacebookVideoCaptureStatus.PAUSED
         ) {
-            latestFacebookVideoBitmap = null
+            synchronized(sourceFrameLock) {
+                recycleFacebookBitmapLocked()
+                lastFacebookVideoFrameAtMs = 0L
+            }
         }
     }
 
@@ -351,14 +419,79 @@ class LiveBroadcastEngine(
         sourceModeId: String = VideoSourceType.NONE.id,
         isFacebookVideoOnly: Boolean = false,
     ) {
-        useCameraFrame = isCamera
-        useImageFrame = isImage
-        useLocalVideoFrame = isLocalOrHls
-        useFacebookVideoOnlyFrame = isFacebookVideoOnly
-        activeSourceModeId = sourceModeId
-        if (!isLocalOrHls) externalPcmQueue.clear()
-        if (!isFacebookVideoOnly) latestFacebookVideoBitmap = null
+        val now = System.currentTimeMillis()
+        synchronized(sourceFrameLock) {
+            sourceGeneration.incrementAndGet()
+            sourceSwitchedAtMs = now
+            useCameraFrame = isCamera
+            useImageFrame = isImage
+            useLocalVideoFrame = isLocalOrHls
+            useFacebookVideoOnlyFrame = isFacebookVideoOnly
+            activeSourceModeId = sourceModeId
+            // Strictly isolate source buffers so stale frames from a prior source never leak.
+            if (!isLocalOrHls) {
+                externalPcmQueue.clear()
+                latestLocalVideoBitmap = null
+                lastLocalVideoFrameAtMs = 0L
+            }
+            if (!isFacebookVideoOnly) {
+                recycleFacebookBitmapLocked()
+                lastFacebookVideoFrameAtMs = 0L
+            }
+            if (!isImage) {
+                latestImageSourceBitmap = null
+                lastImageSetAtMs = 0L
+            }
+            if (!isCamera && !currentPipLayout.isEnabled) {
+                latestCameraBitmap = null
+                lastCameraFrameAtMs = 0L
+            }
+        }
     }
+
+    fun getActiveSourceFrameAgeMs(nowMs: Long = System.currentTimeMillis()): Long = synchronized(sourceFrameLock) {
+        val lastAt = when {
+            useFacebookVideoOnlyFrame -> lastFacebookVideoFrameAtMs
+            _isScreenCaptureActive.value -> lastScreenFrameAtMs
+            useLocalVideoFrame -> lastLocalVideoFrameAtMs
+            useCameraFrame -> lastCameraFrameAtMs
+            useImageFrame -> return@synchronized 0L
+            else -> return@synchronized 0L
+        }
+        if (lastAt <= 0L) return@synchronized (nowMs - sourceSwitchedAtMs).coerceAtLeast(0L)
+        (nowMs - lastAt).coerceAtLeast(0L)
+    }
+
+    fun isActiveSourceFrameFresh(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = SOURCE_STALE_TIMEOUT_MS,
+    ): Boolean = synchronized(sourceFrameLock) {
+        when {
+            useFacebookVideoOnlyFrame -> {
+                val bmp = latestFacebookVideoBitmap
+                bmp != null && !bmp.isRecycled && lastFacebookVideoFrameAtMs > 0L && (nowMs - lastFacebookVideoFrameAtMs) <= maxAgeMs
+            }
+            _isScreenCaptureActive.value -> {
+                val bmp = _screenPreviewBitmap.value
+                bmp != null && !bmp.isRecycled && lastScreenFrameAtMs > 0L && (nowMs - lastScreenFrameAtMs) <= maxAgeMs
+            }
+            useLocalVideoFrame -> {
+                val bmp = latestLocalVideoBitmap
+                bmp != null && !bmp.isRecycled && lastLocalVideoFrameAtMs > 0L && (nowMs - lastLocalVideoFrameAtMs) <= maxAgeMs
+            }
+            useCameraFrame -> {
+                val bmp = latestCameraBitmap
+                bmp != null && !bmp.isRecycled && lastCameraFrameAtMs > 0L && (nowMs - lastCameraFrameAtMs) <= maxAgeMs
+            }
+            useImageFrame -> {
+                val bmp = latestImageSourceBitmap
+                bmp != null && !bmp.isRecycled
+            }
+            else -> false
+        }
+    }
+
+    fun getActiveSourceGeneration(): Int = sourceGeneration.get()
 
     fun setScreenCaptureRequestingConsent() {
         _screenCaptureState.value = _screenCaptureState.value.copy(
@@ -489,6 +622,7 @@ class LiveBroadcastEngine(
                     frameBitmap = Bitmap.createBitmap(screenPixelScratch, imgW, imgH, Bitmap.Config.ARGB_8888)
                 }
                 _screenPreviewBitmap.value = frameBitmap
+                lastScreenFrameAtMs = System.currentTimeMillis()
                 if (_isScreenCaptureActive.value && !useFacebookVideoOnlyFrame) {
                     activeSourceWidth = imgW
                     activeSourceHeight = imgH
@@ -620,24 +754,33 @@ class LiveBroadcastEngine(
             onLog(LogLevel.ERROR, "Broadcast blocked: RTMP Server URL or Stream Key missing.")
             return
         }
-        // Never silently broadcast a blank Standby canvas when Facebook Embed cannot provide verified frames
+        // Never silently broadcast a blank Standby canvas when Facebook Embed cannot provide verified fresh frames
         if (activeSourceModeId == VideoSourceType.FACEBOOK_EMBED.id && !_isScreenCaptureActive.value) {
             val fbState = _facebookVideoCaptureState.value
+            val hasLiveFbBmp = synchronized(sourceFrameLock) {
+                latestFacebookVideoBitmap?.let { !it.isRecycled } == true
+            }
             val validVideoOnly = useFacebookVideoOnlyFrame &&
                 fbState.isCapturingLive &&
-                latestFacebookVideoBitmap != null
+                !fbState.isVideoStalled &&
+                fbState.isCaptureFresh() &&
+                hasLiveFbBmp
             if (!validVideoOnly) {
-                val (summary, details) = when (fbState.status) {
-                    FacebookVideoCaptureStatus.DRM_PROTECTED ->
+                val (summary, details) = when {
+                    fbState.status == FacebookVideoCaptureStatus.DRM_PROTECTED ->
                         "DRM-Protected Facebook Video" to (fbState.lastError.ifBlank {
                             "Encrypted/protected video surface detected. DRM cannot be bypassed and no full-screen fallback is performed."
                         })
-                    FacebookVideoCaptureStatus.NO_VIDEO_FOUND ->
+                    fbState.status == FacebookVideoCaptureStatus.NO_VIDEO_FOUND ->
                         "No Video Player Detected" to "Isolated WebView found no playable <video> element on this page. Open a public video or sign in."
-                    FacebookVideoCaptureStatus.UNSUPPORTED, FacebookVideoCaptureStatus.ERROR ->
+                    fbState.status == FacebookVideoCaptureStatus.UNSUPPORTED || fbState.status == FacebookVideoCaptureStatus.ERROR ->
                         "Video-Only Capture Unavailable" to (fbState.lastError.ifBlank {
                             "Isolated PixelCopy capture failed. No silent full-screen fallback is performed."
                         })
+                    fbState.isVideoStalled ->
+                        "Facebook Video Playback Stalled" to "The isolated Facebook player stopped advancing frames. Resume playback before broadcasting."
+                    fbState.isCapturingLive && !fbState.isCaptureFresh() ->
+                        "Facebook Frames Are Stale" to "No fresh PixelCopy frames arrived recently. Refusing to publish stale or black video."
                     else ->
                         "Facebook Embed is Preview-Only" to "WebView Facebook embeds cannot be encoded in Preview-Only mode. Switch to Video Only (isolated player crop) or Live Input (Screen Capture), or choose Camera, MP4, or HLS."
                 }
@@ -782,36 +925,41 @@ class LiveBroadcastEngine(
 
                 val activeSource = resolveActiveSourceBitmap()
                 val secondaryPip = if (currentPipLayout.isEnabled && !useCameraFrame) latestCameraBitmap else null
-                val composited = compositor.composite(
-                    width = targetDims.width,
-                    height = targetDims.height,
-                    sourceBitmap = activeSource,
-                    sourceTransform = currentTransform,
-                    layers = currentLayers,
-                    secondaryBitmap = secondaryPip,
-                    pipLayout = currentPipLayout,
-                    pipScale = currentPipScale,
-                    frameTimeMs = System.currentTimeMillis(),
-                )
                 val ptsUs = (System.nanoTime() - mediaOriginNano) / 1000L
                 val inIndex = encoder.dequeueInputBuffer(10_000)
                 if (inIndex >= 0) {
-                    var queued = false
-                    if (encCfg.useInputImage) {
-                        val img = runCatching { encoder.getInputImage(inIndex) }.getOrNull()
-                        if (img != null && img.planes.size >= 3) {
-                            val totalBytes = compositor.fillYuv420ImagePlanes(composited, img)
-                            encoder.queueInputBuffer(inIndex, 0, totalBytes, ptsUs, 0)
-                            queued = true
+                    synchronized(compositorLock) {
+                        val composited = compositor.composite(
+                            width = targetDims.width,
+                            height = targetDims.height,
+                            sourceBitmap = activeSource,
+                            sourceTransform = currentTransform,
+                            layers = currentLayers,
+                            secondaryBitmap = secondaryPip,
+                            pipLayout = currentPipLayout,
+                            pipScale = currentPipScale,
+                            frameTimeMs = System.currentTimeMillis(),
+                        )
+                        var queued = false
+                        if (encCfg.useInputImage) {
+                            val img = runCatching { encoder.getInputImage(inIndex) }.getOrNull()
+                            if (img != null && img.planes.size >= 3) {
+                                val totalBytes = compositor.fillYuv420ImagePlanes(composited, img)
+                                val inBufCap = runCatching { encoder.getInputBuffer(inIndex)?.capacity() ?: totalBytes }.getOrDefault(totalBytes)
+                                val safeBytes = totalBytes.coerceIn(0, inBufCap)
+                                encoder.queueInputBuffer(inIndex, 0, safeBytes, ptsUs, 0)
+                                queued = true
+                            }
                         }
-                    }
-                    if (!queued) {
-                        val inBuf = encoder.getInputBuffer(inIndex)
-                        if (inBuf != null) {
-                            val yuv = compositor.bitmapToYuv420(composited, encCfg.semiPlanar, encCfg.stride, encCfg.sliceHeight)
-                            inBuf.clear()
-                            inBuf.put(yuv, 0, minOf(yuv.size, inBuf.capacity()))
-                            encoder.queueInputBuffer(inIndex, 0, minOf(yuv.size, inBuf.capacity()), ptsUs, 0)
+                        if (!queued) {
+                            val inBuf = encoder.getInputBuffer(inIndex)
+                            if (inBuf != null) {
+                                val yuv = compositor.bitmapToYuv420(composited, encCfg.semiPlanar, encCfg.stride, encCfg.sliceHeight)
+                                inBuf.clear()
+                                val n = minOf(yuv.size, inBuf.capacity())
+                                inBuf.put(yuv, 0, n)
+                                encoder.queueInputBuffer(inIndex, 0, n, ptsUs, 0)
+                            }
                         }
                     }
                 }
@@ -940,13 +1088,16 @@ class LiveBroadcastEngine(
         }
     }
 
-    private fun resolveActiveSourceBitmap(): Bitmap? = when {
-        useFacebookVideoOnlyFrame -> latestFacebookVideoBitmap
-        _isScreenCaptureActive.value -> _screenPreviewBitmap.value
-        useLocalVideoFrame -> latestLocalVideoBitmap
-        useCameraFrame -> latestCameraBitmap
-        useImageFrame -> latestImageSourceBitmap
-        else -> null
+    private fun resolveActiveSourceBitmap(): Bitmap? = synchronized(sourceFrameLock) {
+        val candidate = when {
+            useFacebookVideoOnlyFrame -> latestFacebookVideoBitmap
+            _isScreenCaptureActive.value -> _screenPreviewBitmap.value
+            useLocalVideoFrame -> latestLocalVideoBitmap
+            useCameraFrame -> latestCameraBitmap
+            useImageFrame -> latestImageSourceBitmap
+            else -> null
+        }
+        candidate?.takeIf { !it.isRecycled }
     }
 
     private data class EncoderConfig(
@@ -1039,6 +1190,11 @@ class LiveBroadcastEngine(
             connectionHealthLabel = activeConnectionHealthLabel,
             facebookVideoCaptureStatus = fbState.status.id,
             facebookVideoCaptureDetail = fbState.lastError.ifBlank { fbState.statusDetail },
+            sourceFrameAgeMs = getActiveSourceFrameAgeMs(),
+            sourceFrameStale = activeSourceModeId != VideoSourceType.NONE.id &&
+                activeSourceModeId != VideoSourceType.IMAGE_MEDIA.id &&
+                !isActiveSourceFrameFresh(),
+            staleFramesDetected = staleFramesDetected.get(),
         )
     }
 
@@ -1047,7 +1203,7 @@ class LiveBroadcastEngine(
         format: OutputFormat,
         hasMicPermission: Boolean,
     ): Exception? {
-        val wantAudio = settings.audioEnabled && hasMicPermission
+        val wantAudio = settings.audioEnabled && (hasMicPermission || useLocalVideoFrame)
         val endpoint = settings.serverUrl.trim()
         val targetDims = settings.outputResolution.resolveDimensions(format)
         val outW = targetDims.width
@@ -1303,19 +1459,107 @@ class LiveBroadcastEngine(
                     nextFrameNs = System.nanoTime()
                 }
 
+                val nowFrameMs = System.currentTimeMillis()
+                fun emitStatsNow(nowMs: Long) {
+                    val spsSize = cachedSps?.size ?: 0
+                    val ppsSize = cachedPps?.size ?: 0
+                    val diag = buildDiagnosticsSnapshot(curMediaStage, spsSize, ppsSize, profileLevel, encoderSummary)
+                    if (verifiedLive) {
+                        val elapsedSec = ((nowMs - lastStatsMs) / 1000f).coerceAtLeast(0.1f)
+                        val curMediaBytes = rtmpClient.videoBytesSent.get() + rtmpClient.audioBytesSent.get()
+                        val curFrames = framesSent.get()
+                        val kbps = (((curMediaBytes - lastStatsVideoBytes) * 8f) / 1000f / elapsedSec).toInt().coerceAtLeast(0)
+                        val actualFps = (curFrames - lastStatsFrames) / elapsedSec
+                        _broadcastState.value = BroadcastState.Live(
+                            endpoint = endpointLabel,
+                            startedAtMs = startWallMs,
+                            uptimeSec = (nowMs - startWallMs) / 1000L,
+                            actualFps = actualFps,
+                            bitrateKbps = kbps,
+                            framesSent = curFrames,
+                            droppedFrames = droppedFrames.get(),
+                            bytesSent = curMediaBytes,
+                            audioActive = audioStarted && !currentMicMuted,
+                            audioPacketsSent = rtmpClient.audioPacketsSent.get(),
+                            keyframesSent = rtmpClient.keyframesSent.get(),
+                            avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
+                            aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
+                            pingsAnswered = rtmpClient.pingsAnswered.get(),
+                            encoderInfo = encoderSummary,
+                            outputWidth = outW,
+                            outputHeight = outH,
+                            sourceWidth = activeSourceWidth,
+                            sourceHeight = activeSourceHeight,
+                            isUpscaled = diag.isUpscaled,
+                            isGenuine4K = diag.isGenuine4K,
+                            targetFps = targetFps,
+                            targetBitrateKbps = settings.videoBitrateKbps,
+                            effectiveAbrBitrateKbps = activeAbrBitrateKbps,
+                            videoCodecLabel = codecChoice.shortLabel,
+                            isHardwareEncoder = encCfg.isHardwareAccelerated,
+                            avSyncDriftMs = diag.avSyncDriftMs,
+                            connectionHealthLabel = activeConnectionHealthLabel,
+                            diagnostics = diag,
+                        )
+                        lastStatsVideoBytes = curMediaBytes
+                        lastStatsFrames = curFrames
+                    } else {
+                        val detail = when {
+                            curMediaStage == MediaStage.WAITING_FRAMES ->
+                                "Publish.Start OK — waiting for fresh frames from $activeSourceModeId…"
+                            _isScreenCaptureActive.value && screenFramesCaptured.get() == 0L ->
+                                "Publish.Start OK — waiting for MediaProjection screen frames…"
+                            !seqHeaderSent -> "Publish.Start OK — waiting for ${codecChoice.shortLabel} sequence header…"
+                            else -> "${codecChoice.shortLabel} header sent — waiting for first valid IDR keyframe…"
+                        }
+                        _broadcastState.value = BroadcastState.Publishing(
+                            endpoint = endpointLabel,
+                            detail = detail,
+                            diagnostics = diag,
+                        )
+                    }
+                    lastStatsMs = nowMs
+                }
+
+                val activeSourceIsDynamic = useFacebookVideoOnlyFrame ||
+                    _isScreenCaptureActive.value ||
+                    useLocalVideoFrame ||
+                    useCameraFrame
+                val sourceFresh = !activeSourceIsDynamic || isActiveSourceFrameFresh(nowFrameMs)
+                if (activeSourceIsDynamic && !sourceFresh) {
+                    staleFramesDetected.incrementAndGet()
+                    if (verifiedLive) {
+                        curMediaStage = MediaStage.STALLED
+                        activeConnectionHealthLabel = "STALLED"
+                        if (!stallWarned) {
+                            stallWarned = true
+                            val ageMs = getActiveSourceFrameAgeMs(nowFrameMs)
+                            onLog(
+                                LogLevel.WARN,
+                                "Active source ($activeSourceModeId) stopped delivering fresh frames (${ageMs}ms stale) — holding encode to avoid publishing stale/black video.",
+                            )
+                        }
+                    } else {
+                        curMediaStage = MediaStage.WAITING_FRAMES
+                    }
+                    // Still drain any already-queued encoder output, then skip queuing stale/standby frames.
+                    while (running.get() && rtmpClient.isConnected) {
+                        val outIndex = runCatching { encoder.dequeueOutputBuffer(bufferInfo, 0) }.getOrDefault(-1)
+                        if (outIndex >= 0) {
+                            encoder.releaseOutputBuffer(outIndex, false)
+                        } else {
+                            break
+                        }
+                    }
+                    if (nowFrameMs - lastStatsMs >= 500L) {
+                        emitStatsNow(nowFrameMs)
+                    }
+                    rtmpClient.disconnectError?.let { throw it }
+                    continue
+                }
+
                 val activeSource = resolveActiveSourceBitmap()
-                val secondaryPip = if (currentPipLayout.isEnabled && !useCameraFrame) latestCameraBitmap else null
-                val composited = compositor.composite(
-                    width = outW,
-                    height = outH,
-                    sourceBitmap = activeSource,
-                    sourceTransform = currentTransform,
-                    layers = currentLayers,
-                    secondaryBitmap = secondaryPip,
-                    pipLayout = currentPipLayout,
-                    pipScale = currentPipScale,
-                    frameTimeMs = System.currentTimeMillis(),
-                )
+                val secondaryPip = if (currentPipLayout.isEnabled && !useCameraFrame) latestCameraBitmap?.takeIf { !it.isRecycled } else null
                 val ptsUs = (System.nanoTime() - mediaOriginNano) / 1000L
 
                 val inIndex = try {
@@ -1327,34 +1571,50 @@ class LiveBroadcastEngine(
                 }
 
                 if (inIndex >= 0) {
-                    var queued = false
-                    if (encCfg.useInputImage) {
-                        val img = runCatching { encoder.getInputImage(inIndex) }.getOrNull()
-                        if (img != null && img.planes.size >= 3) {
-                            val totalBytes = compositor.fillYuv420ImagePlanes(composited, img)
-                            encoder.queueInputBuffer(inIndex, 0, totalBytes, ptsUs, 0)
-                            queued = true
-                        }
-                    }
-                    if (!queued) {
-                        val inBuf = encoder.getInputBuffer(inIndex)
-                        if (inBuf != null) {
-                            val yuv = compositor.bitmapToYuv420(
-                                bitmap = composited,
-                                semiPlanar = encCfg.semiPlanar,
-                                stride = encCfg.stride,
-                                sliceHeight = encCfg.sliceHeight,
-                            )
-                            if (inBuf.capacity() < yuv.size) {
-                                encoderErrors.incrementAndGet()
-                                lastEncoderError = "Input buffer capacity ${inBuf.capacity()}B < YUV frame ${yuv.size}B"
-                                throw RtmpException("Encoder buffer mismatch: $lastEncoderError", isRetryable = false)
+                    val queued = synchronized(compositorLock) {
+                        val composited = compositor.composite(
+                            width = outW,
+                            height = outH,
+                            sourceBitmap = activeSource,
+                            sourceTransform = currentTransform,
+                            layers = currentLayers,
+                            secondaryBitmap = secondaryPip,
+                            pipLayout = currentPipLayout,
+                            pipScale = currentPipScale,
+                            frameTimeMs = nowFrameMs,
+                        )
+                        var ok = false
+                        if (encCfg.useInputImage) {
+                            val img = runCatching { encoder.getInputImage(inIndex) }.getOrNull()
+                            if (img != null && img.planes.size >= 3) {
+                                val totalBytes = compositor.fillYuv420ImagePlanes(composited, img)
+                                val inBufCap = runCatching { encoder.getInputBuffer(inIndex)?.capacity() ?: totalBytes }.getOrDefault(totalBytes)
+                                val safeBytes = totalBytes.coerceIn(0, inBufCap)
+                                encoder.queueInputBuffer(inIndex, 0, safeBytes, ptsUs, 0)
+                                ok = true
                             }
-                            inBuf.clear()
-                            inBuf.put(yuv, 0, yuv.size)
-                            encoder.queueInputBuffer(inIndex, 0, yuv.size, ptsUs, 0)
-                            queued = true
                         }
+                        if (!ok) {
+                            val inBuf = encoder.getInputBuffer(inIndex)
+                            if (inBuf != null) {
+                                val yuv = compositor.bitmapToYuv420(
+                                    bitmap = composited,
+                                    semiPlanar = encCfg.semiPlanar,
+                                    stride = encCfg.stride,
+                                    sliceHeight = encCfg.sliceHeight,
+                                )
+                                if (inBuf.capacity() < yuv.size) {
+                                    encoderErrors.incrementAndGet()
+                                    lastEncoderError = "Input buffer capacity ${inBuf.capacity()}B < YUV frame ${yuv.size}B"
+                                    throw RtmpException("Encoder buffer mismatch: $lastEncoderError", isRetryable = false)
+                                }
+                                inBuf.clear()
+                                inBuf.put(yuv, 0, yuv.size)
+                                encoder.queueInputBuffer(inIndex, 0, yuv.size, ptsUs, 0)
+                                ok = true
+                            }
+                        }
+                        ok
                     }
                     if (queued) {
                         framesQueuedToEncoder.incrementAndGet()
@@ -1429,7 +1689,11 @@ class LiveBroadcastEngine(
                                                 multiDestPublisher.sendVideoPacket(tag, tsMs, isKey)
                                                 framesSent.incrementAndGet()
                                                 lastVideoPacketWallMs = System.currentTimeMillis()
-                                                stallWarned = false
+                                                if (stallWarned) {
+                                                    stallWarned = false
+                                                    activeConnectionHealthLabel = "HEALTHY"
+                                                    onLog(LogLevel.OK, "Fresh frames resumed from source ($activeSourceModeId) — live TX recovered.")
+                                                }
                                                 curMediaStage = MediaStage.TRANSMITTING
                                                 if (!firstKeyframeSent && isKey) {
                                                     firstKeyframeSent = true
@@ -1492,62 +1756,7 @@ class LiveBroadcastEngine(
                 }
 
                 if (nowMs - lastStatsMs >= 500L) {
-                    val spsSize = cachedSps?.size ?: 0
-                    val ppsSize = cachedPps?.size ?: 0
-                    val diag = buildDiagnosticsSnapshot(curMediaStage, spsSize, ppsSize, profileLevel, encoderSummary)
-                    if (verifiedLive) {
-                        val elapsedSec = ((nowMs - lastStatsMs) / 1000f).coerceAtLeast(0.1f)
-                        val curMediaBytes = rtmpClient.videoBytesSent.get() + rtmpClient.audioBytesSent.get()
-                        val curFrames = framesSent.get()
-                        val kbps = (((curMediaBytes - lastStatsVideoBytes) * 8f) / 1000f / elapsedSec).toInt().coerceAtLeast(0)
-                        val actualFps = (curFrames - lastStatsFrames) / elapsedSec
-                        _broadcastState.value = BroadcastState.Live(
-                            endpoint = endpointLabel,
-                            startedAtMs = startWallMs,
-                            uptimeSec = (nowMs - startWallMs) / 1000L,
-                            actualFps = actualFps,
-                            bitrateKbps = kbps,
-                            framesSent = curFrames,
-                            droppedFrames = droppedFrames.get(),
-                            bytesSent = curMediaBytes,
-                            audioActive = audioStarted && !currentMicMuted,
-                            audioPacketsSent = rtmpClient.audioPacketsSent.get(),
-                            keyframesSent = rtmpClient.keyframesSent.get(),
-                            avcSeqHeaderSent = rtmpClient.avcSeqHeaderSent,
-                            aacSeqHeaderSent = rtmpClient.aacSeqHeaderSent,
-                            pingsAnswered = rtmpClient.pingsAnswered.get(),
-                            encoderInfo = encoderSummary,
-                            outputWidth = outW,
-                            outputHeight = outH,
-                            sourceWidth = activeSourceWidth,
-                            sourceHeight = activeSourceHeight,
-                            isUpscaled = diag.isUpscaled,
-                            isGenuine4K = diag.isGenuine4K,
-                            targetFps = targetFps,
-                            targetBitrateKbps = settings.videoBitrateKbps,
-                            effectiveAbrBitrateKbps = activeAbrBitrateKbps,
-                            videoCodecLabel = codecChoice.shortLabel,
-                            isHardwareEncoder = encCfg.isHardwareAccelerated,
-                            avSyncDriftMs = diag.avSyncDriftMs,
-                            connectionHealthLabel = activeConnectionHealthLabel,
-                            diagnostics = diag,
-                        )
-                        lastStatsVideoBytes = curMediaBytes
-                        lastStatsFrames = curFrames
-                    } else {
-                        val detail = when {
-                            _isScreenCaptureActive.value && screenFramesCaptured.get() == 0L ->
-                                "Publish.Start OK — waiting for MediaProjection screen frames…"
-                            !seqHeaderSent -> "Publish.Start OK — waiting for ${codecChoice.shortLabel} sequence header…"
-                            else -> "${codecChoice.shortLabel} header sent — waiting for first valid IDR keyframe…"
-                        }
-                        _broadcastState.value = BroadcastState.Publishing(
-                            endpoint = endpointLabel,
-                            detail = detail,
-                            diagnostics = diag,
-                        )
-                    }
-                    lastStatsMs = nowMs
+                    emitStatsNow(nowMs)
                 }
             }
             rtmpClient.disconnectError?.let { return it }
@@ -1861,6 +2070,14 @@ class LiveBroadcastEngine(
                         val micRead = micRec?.read(micBuf, 0, micBuf.size) ?: 0
                         val read = maxOf(appRead, micRead)
                         if (read <= 0) continue
+                        // Zero-fill any tail bytes when one AudioRecord returned fewer bytes than the other
+                        // so stale PCM from the previous iteration is never mixed into the stream.
+                        if (playbackRec != null && appRead in 0 until read) {
+                            java.util.Arrays.fill(appBuf, appRead, read, 0.toByte())
+                        }
+                        if (micRec != null && micRead in 0 until read) {
+                            java.util.Arrays.fill(micBuf, micRead, read, 0.toByte())
+                        }
 
                         if (playbackRec != null && appRead > 0) {
                             if (ScreenCaptureAnalyzer.isPcmBufferSilent(appBuf, appRead)) {
@@ -2137,7 +2354,9 @@ class LiveBroadcastEngine(
                     val asc = fmt.getByteBuffer("csd-0")?.let { bufferToBytes(it) }
                         ?: FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
                     if (!headerSent) {
-                        rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(asc))
+                        val hdr = FlvMuxerHelper.buildAacSequenceHeader(asc, sampleRate, channels)
+                        rtmpClient.sendAacSequenceHeader(hdr)
+                        multiDestPublisher.sendAudioSequenceHeader(hdr)
                         headerSent = true
                         onHeaderSent(true)
                         onLog(LogLevel.OK, "AAC Sequence Header sent (${asc.size}B AudioSpecificConfig).")
@@ -2155,19 +2374,25 @@ class LiveBroadcastEngine(
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         if (isConfig) {
                             if (!headerSent) {
-                                rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(aac))
+                                val hdr = FlvMuxerHelper.buildAacSequenceHeader(aac, sampleRate, channels)
+                                rtmpClient.sendAacSequenceHeader(hdr)
+                                multiDestPublisher.sendAudioSequenceHeader(hdr)
                                 headerSent = true
                                 onHeaderSent(true)
                             }
                         } else {
                             if (!headerSent) {
                                 val fallbackAsc = FlvMuxerHelper.buildDefaultAacLcConfig(sampleRate, channels)
-                                rtmpClient.sendAacSequenceHeader(FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc))
+                                val hdr = FlvMuxerHelper.buildAacSequenceHeader(fallbackAsc, sampleRate, channels)
+                                rtmpClient.sendAacSequenceHeader(hdr)
+                                multiDestPublisher.sendAudioSequenceHeader(hdr)
                                 headerSent = true
                                 onHeaderSent(true)
                             }
                             val tsMs = (info.presentationTimeUs / 1000L).toInt().coerceAtLeast(0)
-                            rtmpClient.sendAudioPacket(FlvMuxerHelper.buildAacRawTag(aac), tsMs)
+                            val rawTag = FlvMuxerHelper.buildAacRawTag(aac, sampleRate, channels)
+                            rtmpClient.sendAudioPacket(rawTag, tsMs)
+                            multiDestPublisher.sendAudioPacket(rawTag, tsMs)
                         }
                     }
                 }
@@ -2203,6 +2428,18 @@ class LiveBroadcastEngine(
     fun release() {
         stopBroadcast()
         stopScreenCapture()
-        compositor.release()
+        synchronized(sourceFrameLock) {
+            recycleFacebookBitmapLocked()
+            latestLocalVideoBitmap = null
+            latestCameraBitmap = null
+            latestImageSourceBitmap = null
+        }
+        synchronized(compositorLock) {
+            compositor.release()
+        }
+    }
+
+    companion object {
+        const val SOURCE_STALE_TIMEOUT_MS = 3_500L
     }
 }

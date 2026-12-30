@@ -1290,11 +1290,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setActiveSource(source: VideoSourceType) {
-        // Keep an active MediaProjection session alive when toggling back to Facebook Preview mode
-        if (source != VideoSourceType.SCREEN_CAPTURE &&
-            source != VideoSourceType.FACEBOOK_EMBED &&
-            isScreenCaptureActive.value
-        ) {
+        val currentFbMode = _uiState.value.facebookCaptureMode
+        val keepScreenCapture = source == VideoSourceType.SCREEN_CAPTURE ||
+            (source == VideoSourceType.FACEBOOK_EMBED && currentFbMode == FacebookCaptureMode.LIVE_SCREEN_CAPTURE)
+        if (!keepScreenCapture && isScreenCaptureActive.value) {
             broadcastEngine.stopScreenCapture()
         }
         val isLocalOrHls = source == VideoSourceType.LOCAL_VIDEO || source == VideoSourceType.HLS_STREAM
@@ -1304,14 +1303,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             localVideoEngine.setBroadcastFrameCapture(true, _uiState.value.rtmpSettings.fps)
         }
+        val isFbVideoOnly = source == VideoSourceType.FACEBOOK_EMBED &&
+            currentFbMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW
         _uiState.update {
             it.copy(
                 activeSource = source,
-                facebookCaptureMode = if (source == VideoSourceType.FACEBOOK_EMBED) {
-                    FacebookCaptureMode.PREVIEW_ONLY
-                } else {
-                    it.facebookCaptureMode
-                },
             )
         }
         broadcastEngine.setActiveSourceMode(
@@ -1319,6 +1315,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             isImage = source == VideoSourceType.IMAGE_MEDIA,
             isLocalOrHls = isLocalOrHls,
             sourceModeId = source.id,
+            isFacebookVideoOnly = isFbVideoOnly,
         )
         appendLog(LogLevel.INFO, "Source switched to ${source.label}.")
     }
@@ -1895,6 +1892,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 outputResolution = _uiState.value.rtmpSettings.outputResolution,
             )
             if (ok) {
+                localVideoEngine.setBroadcastFrameCapture(false)
+                localVideoEngine.pause()
                 _uiState.update {
                     it.copy(
                         activeSource = VideoSourceType.SCREEN_CAPTURE,
@@ -1907,6 +1906,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     isImage = false,
                     isLocalOrHls = false,
                     sourceModeId = VideoSourceType.SCREEN_CAPTURE.id,
+                    isFacebookVideoOnly = false,
                 )
             } else {
                 _uiState.update {
@@ -1942,12 +1942,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setMediaSourceUri(uriString: String) {
+        if (isScreenCaptureActive.value) broadcastEngine.stopScreenCapture()
+        localVideoEngine.setBroadcastFrameCapture(false)
+        localVideoEngine.pause()
         broadcastEngine.setImageSourceUri(uriString)
         broadcastEngine.setActiveSourceMode(
             isCamera = false,
             isImage = true,
             isLocalOrHls = false,
             sourceModeId = VideoSourceType.IMAGE_MEDIA.id,
+            isFacebookVideoOnly = false,
         )
         _uiState.update {
             it.copy(
@@ -2036,6 +2040,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val useVideoOnly = targetMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW
+        // Stop competing background video/screen sources so old frames or audio never leak into Facebook Video-Only mode.
+        localVideoEngine.setBroadcastFrameCapture(false)
+        localVideoEngine.pause()
+        if (useVideoOnly && isScreenCaptureActive.value) {
+            broadcastEngine.stopScreenCapture()
+        }
         _uiState.update {
             it.copy(
                 facebookEmbedLoadedUrl = url,
@@ -2388,15 +2398,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val state = _uiState.value
+        val fbState = facebookVideoCaptureState.value
         val fbVideoOnlyReady = state.facebookCaptureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW &&
-            facebookVideoCaptureState.value.isCapturingLive
+            fbState.isCaptureFresh() &&
+            !fbState.isVideoStalled
         if (state.activeSource == VideoSourceType.FACEBOOK_EMBED && !isScreenCaptureActive.value && !fbVideoOnlyReady) {
-            val fbStatus = facebookVideoCaptureState.value.status
-            val reason = when (fbStatus) {
-                FacebookVideoCaptureStatus.DRM_PROTECTED -> "DRM-protected Facebook video detected — cannot broadcast protected content."
-                FacebookVideoCaptureStatus.NO_VIDEO_FOUND -> "No <video> player detected in Facebook WebView."
-                FacebookVideoCaptureStatus.UNSUPPORTED, FacebookVideoCaptureStatus.ERROR -> "Video-only capture failed — check Sources diagnostics."
-                else -> "Facebook Embed is Preview-Only. Start Video Only capture or Live Screen Capture before going live."
+            val fbStatus = fbState.status
+            val reason = when {
+                fbStatus == FacebookVideoCaptureStatus.DRM_PROTECTED ->
+                    "DRM-protected Facebook video detected — cannot broadcast protected content."
+                fbStatus == FacebookVideoCaptureStatus.NO_VIDEO_FOUND ->
+                    "No <video> player detected in Facebook WebView."
+                fbStatus == FacebookVideoCaptureStatus.UNSUPPORTED || fbStatus == FacebookVideoCaptureStatus.ERROR ->
+                    "Video-only capture failed — check Sources diagnostics."
+                fbState.isVideoStalled ->
+                    "Facebook video-only playback is stalled (no new frames). Resume playback before going live."
+                fbState.isCapturingLive && !fbState.isCaptureFresh() ->
+                    "Facebook video-only frames are stale. Wait for fresh player frames before going live."
+                else ->
+                    "Facebook Embed is Preview-Only. Start Video Only capture or Live Screen Capture before going live."
             }
             _uiState.update {
                 it.copy(

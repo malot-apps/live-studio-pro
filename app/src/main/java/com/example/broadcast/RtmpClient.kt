@@ -80,9 +80,12 @@ class RtmpClient(
     var disconnectError: IOException? = null
         private set
 
-    @Volatile
-    var totalBytesSent: Long = 0L
-        private set
+    private val totalBytesSentCounter = AtomicLong(0L)
+    val totalBytesSent: Long
+        get() = totalBytesSentCounter.get()
+
+    val isMediaVerified: Boolean
+        get() = avcSeqHeaderSent && keyframesSent.get() > 0L && videoPacketsSent.get() > 0L && videoBytesSent.get() > 0L
 
     val videoBytesSent = AtomicLong(0L)
     val audioBytesSent = AtomicLong(0L)
@@ -200,7 +203,7 @@ class RtmpClient(
             val connectProps = linkedMapOf<String, Any?>(
                 "app" to parsed.app,
                 "type" to "nonprivate",
-                "flashVer" to "FMLE/3.0 (compatible; LiveStudioPro/2.4)",
+                "flashVer" to "FMLE/3.0 (compatible; LiveStudioPro/4.0)",
                 "tcUrl" to parsed.tcUrl,
                 "fpad" to false,
                 "capabilities" to 15.0,
@@ -309,7 +312,7 @@ class RtmpClient(
     }
 
     private fun resetCounters() {
-        totalBytesSent = 0L
+        totalBytesSentCounter.set(0L)
         totalBytesReceived = 0L
         bytesReceivedSinceAck = 0L
         serverChunkSize = 128
@@ -440,8 +443,11 @@ class RtmpClient(
     fun close() {
         readerRunning.set(false)
         val wasConnected = isConnected
+        val hadDisconnectError = disconnectError != null
         isConnected = false
-        if (wasConnected) {
+        // Skip polite teardown commands on already-broken/stalled sockets so close() never blocks.
+        if (wasConnected && !hadDisconnectError) {
+            runCatching { socket?.soTimeout = 500 }
             runCatching {
                 if (activeStreamKey.isNotBlank()) {
                     sendSimpleCommand("FCUnpublish", activeStreamKey, msgStreamId = 0)
@@ -456,10 +462,10 @@ class RtmpClient(
                 }.toByteArray()
                 writeMessage(csid = CSID_CMD, msgTypeId = MSG_AMF0_CMD, msgStreamId = 0, timestamp = 0, payload = payload)
             }
+            runCatching { output?.flush() }
         }
         runCatching { readerThread?.interrupt() }
         readerThread = null
-        runCatching { output?.flush() }
         runCatching { input?.close() }
         runCatching { output?.close() }
         runCatching { socket?.close() }
@@ -498,7 +504,7 @@ class RtmpClient(
         outStream.write(0x03) // C0 version 3
         outStream.write(c1)
         outStream.flush()
-        totalBytesSent += 1537
+        totalBytesSentCounter.addAndGet(1537L)
 
         val s0 = inStream.read()
         if (s0 != 0x03) {
@@ -507,7 +513,7 @@ class RtmpClient(
         val s1 = readFully(inStream, 1536)
         outStream.write(s1)
         outStream.flush()
-        totalBytesSent += 1536
+        totalBytesSentCounter.addAndGet(1536L)
         readFully(inStream, 1536)
     }
 
@@ -589,20 +595,20 @@ class RtmpClient(
                     out.write((msgStreamId shr 16) and 0xFF)
                     out.write((msgStreamId shr 24) and 0xFF)
                     if (useExtTs) writeIntBE(out, timestamp)
-                    totalBytesSent += if (useExtTs) 16 else 12
+                    totalBytesSentCounter.addAndGet(if (useExtTs) 16L else 12L)
                     first = false
                 } else {
                     out.write(0xC0 or (csid and 0x3F)) // fmt=3 continuation
-                    totalBytesSent += 1
+                    totalBytesSentCounter.addAndGet(1L)
                     if (useExtTs) {
                         writeIntBE(out, timestamp)
-                        totalBytesSent += 4
+                        totalBytesSentCounter.addAndGet(4L)
                     }
                 }
                 val chunk = min(outChunkSize, len - offset)
                 if (chunk > 0) {
                     out.write(payload, offset, chunk)
-                    totalBytesSent += chunk
+                    totalBytesSentCounter.addAndGet(chunk.toLong())
                     offset += chunk
                 }
                 if (len == 0) break
@@ -625,7 +631,7 @@ class RtmpClient(
                 val values = Amf0.decodeAll(msg.payload)
                 val cmd = values.getOrNull(0) as? String
                 val tx = (values.getOrNull(1) as? Number)?.toDouble() ?: -1.0
-                if (cmd == "_error" && tx == expectedTx) {
+                if (cmd == "_error" && (tx == expectedTx || tx == 0.0)) {
                     val info = values.getOrNull(3) as? Map<*, *>
                     val desc = info?.get("description") ?: info?.get("code") ?: "Rejected by server"
                     throw RtmpException("RTMP $commandName failed: $desc", isRetryable = false)
@@ -647,7 +653,7 @@ class RtmpClient(
                 val values = Amf0.decodeAll(msg.payload)
                 val cmd = values.getOrNull(0) as? String
                 val tx = (values.getOrNull(1) as? Number)?.toDouble() ?: -1.0
-                if (cmd == "_error" && tx == expectedTx) {
+                if (cmd == "_error" && (tx == expectedTx || tx == 0.0)) {
                     val info = values.getOrNull(3) as? Map<*, *>
                     throw RtmpException("createStream failed: ${info?.get("description") ?: "Server error"}", isRetryable = false)
                 }
@@ -755,6 +761,9 @@ class RtmpClient(
                 }
             }
 
+            if (state.messageLength > MAX_INCOMING_MESSAGE_BYTES) {
+                throw RtmpException("RTMP incoming message too large (${state.messageLength} bytes)", isRetryable = false)
+            }
             val remaining = (state.messageLength - state.buffer.size()).coerceAtLeast(0)
             val toRead = min(remaining, serverChunkSize)
             if (toRead > 0) {
@@ -860,6 +869,7 @@ class RtmpClient(
         private const val MSG_VIDEO = 9
         private const val MSG_AMF0_DATA = 18
         private const val MSG_AMF0_CMD = 20
+        private const val MAX_INCOMING_MESSAGE_BYTES = 2 * 1024 * 1024
 
         fun parseUrl(serverUrl: String, streamKey: String): ParsedRtmpUrl {
             val cleaned = serverUrl.trim().trimEnd('/')

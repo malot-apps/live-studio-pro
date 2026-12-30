@@ -86,6 +86,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.broadcast.FacebookVideoOnlyCaptureController
+import com.example.broadcast.FacebookVideoOnlyHelper
 import com.example.model.BroadcastState
 import com.example.model.FacebookCaptureMode
 import com.example.model.FacebookVideoCaptureState
@@ -547,6 +548,23 @@ fun StudioCanvasStage(
 
             // Honest notice chip when Facebook Embed WebView is active
             if (activeSource == VideoSourceType.FACEBOOK_EMBED && !facebookEmbedUrl.isNullOrBlank()) {
+                val isVideoOnly = facebookCaptureMode == FacebookCaptureMode.VIDEO_ONLY_WEBVIEW
+                val isVideoOnlyLive = isVideoOnly && facebookVideoCaptureState.isCapturingLive
+                val chipText = when {
+                    isVideoOnlyLive && facebookVideoCaptureState.isVideoStalled ->
+                        "Video-Only capture stalled — check player playback"
+                    isVideoOnlyLive ->
+                        "Video-Only player crop active • surrounding UI excluded"
+                    isVideoOnly ->
+                        "Video-Only isolating <video> player • no full-screen fallback"
+                    else ->
+                        "Preview only • Switch to Video Only or Screen Capture to stream"
+                }
+                val chipTint = when {
+                    isVideoOnlyLive && !facebookVideoCaptureState.isVideoStalled -> SignalEmerald
+                    isVideoOnly && facebookVideoCaptureState.hasError -> TallyLive
+                    else -> SignalAmber
+                }
                 Surface(
                     shape = RoundedCornerShape(4.dp),
                     color = ObsidianBg.copy(alpha = 0.84f),
@@ -562,13 +580,13 @@ fun StudioCanvasStage(
                         Icon(
                             imageVector = Icons.Rounded.WarningAmber,
                             contentDescription = null,
-                            tint = SignalAmber,
+                            tint = chipTint,
                             modifier = Modifier.size(13.dp),
                         )
                         Text(
-                            text = "Preview only • Switch to Live Input (Screen Capture) to stream",
+                            text = chipText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = SignalAmber,
+                            color = chipTint,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1033,8 +1051,11 @@ private fun CameraXLivePreview(
         }
         future.addListener(listener, ContextCompat.getMainExecutor(context))
         onDispose {
-            runCatching { future.get().unbindAll() }
-            executor.shutdownNow()
+            runCatching {
+                val provider = future.get()
+                provider.unbindAll()
+            }
+            executor.shutdown()
         }
     }
 
@@ -1140,6 +1161,8 @@ private fun FacebookSafeWebView(
                             val uri = request?.url ?: return true
                             val scheme = uri.scheme?.lowercase()
                             val host = uri.host?.lowercase()
+                            val urlStr = uri.toString()
+                            if (FacebookVideoOnlyHelper.isSafeFacebookUrl(urlStr)) return false
                             // Allow only HTTPS navigation within Facebook domains
                             return !(scheme == "https" && host != null &&
                                 (host in allowedHosts || host.endsWith(".facebook.com")))
@@ -1147,6 +1170,7 @@ private fun FacebookSafeWebView(
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             pageLoaded = false
+                            loadError = null
                             pageStatus = "Loading…"
                         }
 
@@ -1169,6 +1193,7 @@ private fun FacebookSafeWebView(
                             if (request?.isForMainFrame == true) {
                                 pageStatus = "Blocked / Error"
                                 loadError = error?.description?.toString() ?: "Unable to load Facebook video page."
+                                controller.stop()
                                 if (videoOnlyCaptureEnabled) {
                                     latestOnState(
                                         FacebookVideoCaptureState(
@@ -1195,7 +1220,10 @@ private fun FacebookSafeWebView(
                 webViewRef = webView
                 if (webView.tag != loadSignature) {
                     webView.tag = loadSignature
+                    controller.stop()
                     pageLoaded = false
+                    loadError = null
+                    pageStatus = "Loading…"
                     if (loadDirectUrl) {
                         webView.loadUrl(pluginUrl)
                     } else {
