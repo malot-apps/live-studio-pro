@@ -49,6 +49,7 @@ import type {
   FeatureFlagsConfig,
   InstallationRow,
   MaintenanceConfig,
+  PushNotificationRow,
   SessionRow,
   SocialConfig,
   TicketRow,
@@ -68,6 +69,7 @@ import {
   OverviewTab,
   SupportCenterTab,
 } from '@/components/OperationsTabs';
+import { FcmPushPanel } from '@/components/FcmPushPanel';
 
 const NAV_ITEMS: { id: AdminTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -104,6 +106,7 @@ export default function AdminDashboardPage() {
   const [tickets, setTickets] = useState<TicketRow[]>([]);
   const [admins, setAdmins] = useState<AdminUserRow[]>([]);
   const [logs, setLogs] = useState<AdminLogRow[]>([]);
+  const [pushHistory, setPushHistory] = useState<PushNotificationRow[]>([]);
 
   useEffect(() => {
     if (!auth) {
@@ -216,6 +219,28 @@ export default function AdminDashboardPage() {
             action: x.action || '',
             target: x.target || '',
             summary: x.summary || '',
+            createdAtMs: x.createdAt?.toMillis?.() || 0,
+          };
+        }),
+      );
+
+      const pushSnap = await getDocs(query(collection(db, 'push_notifications'), orderBy('createdAt', 'desc'), limit(50)));
+      setPushHistory(
+        pushSnap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id,
+            type: x.type === 'maintenance' ? 'maintenance' : 'announcement',
+            topic: x.topic || 'all_users',
+            title: x.title || '',
+            body: x.body || '',
+            eta: x.eta || '',
+            actionUrl: x.actionUrl || '',
+            priority: x.priority === 'high' ? 'high' : 'normal',
+            dryRun: Boolean(x.dryRun),
+            fcmMessageId: x.fcmMessageId || '',
+            sentByEmail: x.sentByEmail || '',
+            status: x.status === 'dry_run' ? 'dry_run' : 'sent',
             createdAtMs: x.createdAt?.toMillis?.() || 0,
           };
         }),
@@ -370,13 +395,25 @@ export default function AdminDashboardPage() {
           />
         )}
         {tab === 'announcements' && (
-          <AnnouncementsAndMaintenanceForm
-            announcement={announcement}
-            maintenance={maintenance}
-            saving={saving}
-            onSaveAnnouncement={(a) => writeConfig('announcements', { ...a }, `Announcement enabled=${a.enabled}`)}
-            onSaveMaintenance={(m) => writeConfig('maintenance', { ...m }, `Maintenance enabled=${m.enabled}`)}
-          />
+          <div className="space-y-6">
+            <FcmPushPanel
+              getIdToken={() => user.getIdToken()}
+              history={pushHistory}
+              onAfterSend={loadAll}
+              onDeleteHistory={async (id) => {
+                if (!db) return;
+                await deleteDoc(doc(db, 'push_notifications', id));
+                await loadAll();
+              }}
+            />
+            <AnnouncementsAndMaintenanceForm
+              announcement={announcement}
+              maintenance={maintenance}
+              saving={saving}
+              onSaveAnnouncement={(a) => writeConfig('announcements', { ...a }, `Announcement enabled=${a.enabled}`)}
+              onSaveMaintenance={(m) => writeConfig('maintenance', { ...m }, `Maintenance enabled=${m.enabled}`)}
+            />
+          </div>
         )}
         {tab === 'developer' && (
           <DeveloperAndSocialForm

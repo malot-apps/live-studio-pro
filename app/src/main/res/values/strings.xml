@@ -10,4 +10,8 @@
     <string name="channel_schedule_name">Scheduled Broadcasts</string>
     <string name="channel_schedule_desc">Alerts when a scheduled Live Studio Pro broadcast countdown completes.</string>
     <string name="notif_schedule_title">Scheduled broadcast ready</string>
+    <string name="notif_channel_announcements">Remote Announcements</string>
+    <string name="notif_channel_announcements_desc">Feature updates and announcements from Live Studio Pro.</string>
+    <string name="notif_channel_maintenance">Maintenance Alerts</string>
+    <string name="notif_channel_maintenance_desc">Urgent scheduled maintenance and service status alerts.</string>
 </resources>

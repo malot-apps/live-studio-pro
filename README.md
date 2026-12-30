@@ -249,6 +249,14 @@ export KEY_PASSWORD=your_key_password
 4. Add your Vercel production domain to **Firebase Console → Authentication → Settings → Authorized domains**.
 5. Sign in with the verified bootstrap admin account (`tonmoymirmoloy@gmail.com`) to manage branding, updates, ads, announcements, feature flags, developer profile, support tickets, and RBAC admins.
 
+### Firebase Cloud Messaging (FCM) Push Notifications Setup
+The Admin Web Panel (**Alerts & Maintenance** tab) dispatches real FCM HTTP v1 topic notifications via secure server-side Next.js API routes (`/api/fcm/status` and `/api/fcm/send`), while Android (`StudioMessagingService`) automatically subscribes to `all_users`, `announcements`, `maintenance`, and `updates`:
+1. In **Firebase Console → Project settings → Cloud Messaging**, verify **Firebase Cloud Messaging API (V1)** is enabled.
+2. In **Project settings → Service accounts**, generate a private key JSON for your backend server **only** (never commit it to git, never put it in the Android APK, and never prefix variables with `NEXT_PUBLIC_`).
+3. In **Vercel → Project Settings → Environment Variables**, set `FIREBASE_SERVICE_ACCOUNT_JSON` (or the split `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` variables) and `ADMIN_BOOTSTRAP_EMAIL` (`tonmoymirmoloy@gmail.com`).
+4. Redeploy `/admin-web/` and use **Dry-Run Mode** first to confirm FCM connectivity before sending live announcements or high-priority maintenance alerts.
+5. Push history is stored server-side in `/push_notifications` (admin-read only; client writes blocked by `firestore.rules`).
+
 ### Enabling Live Start.io Ads (Optional Production Step)
 - The app ships with a modular `AdNetworkAdapter` (`AdManager.kt`) that defaults to safe test/house preview slots and never interrupts live broadcasts or recordings.
 - To serve live Start.io inventory, add `com.startapp:inapp-sdk` to `app/build.gradle.kts`, set your Start.io App ID via the Web Admin Panel (**Ads Manager**) or build secrets, and bind the Start.io SDK calls inside `ModularStartIoAdapter`.

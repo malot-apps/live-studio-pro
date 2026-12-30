@@ -258,3 +258,41 @@ test('support tickets, crash reports, and admin logs enforce RBAC and immutabili
   await assertFails(admDb.doc('admin_logs/log_1').update({ summary: 'tampered' }));
   await assertFails(admDb.doc('admin_logs/log_1').delete());
 });
+
+test('push_notifications are admin-read only and forbid client-side writes', async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore(DATABASE_ID).doc('push_notifications/pn_1').set({
+      type: 'maintenance',
+      topic: 'maintenance',
+      title: 'Scheduled Maintenance',
+      body: 'Servers restarting briefly.',
+      status: 'sent',
+      dryRun: false,
+      sentByEmail: ADMIN_EMAIL,
+      createdAt: new Date(Date.now() - 1000),
+    });
+  });
+
+  const anonDb = testEnv.unauthenticatedContext().firestore(DATABASE_ID);
+  const aliceDb = testEnv.authenticatedContext('alice', { email: 'alice@example.com', email_verified: true }).firestore(DATABASE_ID);
+  const admDb = testEnv.authenticatedContext('admin-uid', { email: ADMIN_EMAIL, email_verified: true }).firestore(DATABASE_ID);
+
+  await assertFails(anonDb.doc('push_notifications/pn_1').get());
+  await assertFails(aliceDb.doc('push_notifications/pn_1').get());
+  await assertSucceeds(admDb.doc('push_notifications/pn_1').get());
+
+  // Even admin clients cannot spoof push dispatch records directly from the browser
+  await assertFails(
+    admDb.doc('push_notifications/pn_fake').set({
+      type: 'announcement',
+      topic: 'all_users',
+      title: 'Fake',
+      body: 'Bypass attempt',
+      status: 'sent',
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(admDb.doc('push_notifications/pn_1').update({ title: 'Tampered' }));
+  await assertFails(aliceDb.doc('push_notifications/pn_1').delete());
+  await assertSucceeds(admDb.doc('push_notifications/pn_1').delete());
+});

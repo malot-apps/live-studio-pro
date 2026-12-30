@@ -32,6 +32,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import com.example.data.GoogleAuthHelper
 import com.example.model.BroadcastState
 import com.example.model.LayerType
+import com.example.notifications.FcmTopicHelper
 import com.example.ui.StudioScreen
 import com.example.ui.StudioViewModel
 import com.example.ui.theme.LiveStudioProTheme
@@ -99,6 +100,7 @@ class MainActivity : ComponentActivity() {
                     if (restored.isSignedIn) {
                         studioViewModel.onSignedInAccount(restored)
                     }
+                    FcmTopicHelper.subscribeDefaultTopics(this@MainActivity)
                 }
 
                 // Keep screen awake during live broadcast, recording, or active screen capture

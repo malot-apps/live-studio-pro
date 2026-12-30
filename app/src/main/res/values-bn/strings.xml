@@ -10,4 +10,8 @@
     <string name="channel_schedule_name">নির্ধারিত ব্রডকাস্ট</string>
     <string name="channel_schedule_desc">নির্ধারিত লাইভ স্টুডিও প্রো ব্রডকাস্টের সময় হলে অ্যালার্ট দেয়।</string>
     <string name="notif_schedule_title">নির্ধারিত ব্রডকাস্ট প্রস্তুত</string>
+    <string name="notif_channel_announcements">রিমোট ঘোষণা</string>
+    <string name="notif_channel_announcements_desc">লাইভ স্টুডিও প্রো থেকে নতুন ফিচার ও ঘোষণা।</string>
+    <string name="notif_channel_maintenance">রক্ষণাবেক্ষণ অ্যালার্ট</string>
+    <string name="notif_channel_maintenance_desc">জরুরি নির্ধারিত রক্ষণাবেক্ষণ ও সার্ভার স্ট্যাটাস অ্যালার্ট।</string>
 </resources>

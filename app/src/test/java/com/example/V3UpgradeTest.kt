@@ -184,4 +184,37 @@ class V3UpgradeTest {
         assertEquals("2.5 MB", StorageManagerHelper.formatBytes((2.5 * 1024 * 1024).toLong()))
         assertEquals("1.50 GB", StorageManagerHelper.formatBytes((1.5 * 1024 * 1024 * 1024).toLong()))
     }
+
+    @Test
+    fun fcmPayloadValidator_sanitizesUrlsAndFormatsMaintenanceAlerts() {
+        val maint = com.example.notifications.FcmPayloadValidator.parsePayload(
+            data = mapOf(
+                "type" to "maintenance",
+                "title" to "Server\u0007 Maintenance",
+                "body" to "Cloud sync restarting shortly.",
+                "eta" to "15 min",
+                "actionUrl" to "https://github.com/malot-apps/live-studio-pro",
+            ),
+            notifTitle = null,
+            notifBody = null,
+        )
+        assertNotNull(maint)
+        assertEquals("maintenance", maint!!.type)
+        assertEquals("Server Maintenance", maint.title)
+        assertTrue(maint.body.contains("ETA: 15 min"))
+        assertTrue(maint.highPriority)
+        assertEquals(com.example.notifications.FcmPayloadValidator.CHANNEL_MAINTENANCE, maint.channelId)
+        assertEquals("https://github.com/malot-apps/live-studio-pro", maint.actionUrl)
+
+        // Reject unsafe schemes or embedded credentials in actionUrl
+        assertEquals(null, com.example.notifications.FcmPayloadValidator.sanitizeHttpsUrl("javascript:alert(1)"))
+        assertEquals(null, com.example.notifications.FcmPayloadValidator.sanitizeHttpsUrl("http://example.com"))
+        assertEquals(null, com.example.notifications.FcmPayloadValidator.sanitizeHttpsUrl("https://user:pass@example.com"))
+
+        // Reject empty body payloads
+        assertEquals(
+            null,
+            com.example.notifications.FcmPayloadValidator.parsePayload(emptyMap(), "Title only", ""),
+        )
+    }
 }

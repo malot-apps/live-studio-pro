@@ -142,3 +142,25 @@ export interface AdminLogRow {
   summary: string;
   createdAtMs: number;
 }
+
+export interface PushNotificationRow {
+  id: string;
+  type: 'announcement' | 'maintenance';
+  topic: 'all_users' | 'announcements' | 'maintenance' | 'updates';
+  title: string;
+  body: string;
+  eta: string;
+  actionUrl: string;
+  priority: 'normal' | 'high';
+  dryRun: boolean;
+  fcmMessageId: string;
+  sentByEmail: string;
+  status: 'sent' | 'dry_run';
+  createdAtMs: number;
+}
+
+export interface FcmServerStatus {
+  configured: boolean;
+  projectId: string | null;
+  message: string;
+}

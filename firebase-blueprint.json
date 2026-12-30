@@ -132,6 +132,27 @@
         "summary": "string",
         "createdAt": "timestamp"
       }
+    },
+    "PushNotification": {
+      "path": "/push_notifications/{notifId}",
+      "description": "Server-authored FCM dispatch history for remote announcements and maintenance alerts.",
+      "readAccess": "admin only",
+      "writeAccess": "server-side Firebase Admin SDK only (super_admin may delete)",
+      "fields": {
+        "type": "announcement | maintenance",
+        "topic": "all_users | announcements | maintenance | updates",
+        "title": "string",
+        "body": "string",
+        "eta": "string",
+        "actionUrl": "string (https only or empty)",
+        "priority": "normal | high",
+        "dryRun": "boolean",
+        "fcmMessageId": "string",
+        "sentByUid": "string",
+        "sentByEmail": "string",
+        "status": "sent | dry_run",
+        "createdAt": "timestamp"
+      }
     }
   }
 }
