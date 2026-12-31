@@ -76,6 +76,17 @@ secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
+  ignoreList.add("ADMIN_BOOTSTRAP_EMAIL")
+  ignoreList.add("FIREBASE_CLIENT_EMAIL")
+  ignoreList.add("FIREBASE_PRIVATE_KEY")
+  ignoreList.add("FIREBASE_PROJECT_ID")
+  ignoreList.add("FIREBASE_SERVICE_ACCOUNT_JSON")
+  ignoreList.add("NEXT_PUBLIC_ADMIN_BOOTSTRAP_EMAIL")
+  ignoreList.add("NEXT_PUBLIC_FIREBASE_API_KEY")
+  ignoreList.add("NEXT_PUBLIC_FIREBASE_APP_ID")
+  ignoreList.add("NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN")
+  ignoreList.add("NEXT_PUBLIC_FIREBASE_PROJECT_ID")
+  ignoreList.add("NEXT_PUBLIC_FIRESTORE_DATABASE_ID")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
